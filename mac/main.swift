@@ -229,6 +229,8 @@ final class Bridge: NSObject, NSApplicationDelegate, UNUserNotificationCenterDel
     var callPanel: NSPanel?   // non-nil while a call is showing
     var shownPanel: NSPanel?  // the single panel, created once and reused
     var ring: NSSound?
+    // Like an iPhone: a call stays on the Mac only while it rings, or after you answered or dialled it here.
+    var ownedCall = ""; var dialedAt = Date.distantPast
     var alertsOff = false // macOS notifications for Kitbridge are turned off
     // Alerts already shown, kept across restarts so a reconnect's catch-up never re-shows ones you cleared.
     // Stored as id → "HMAC-SHA256(pairing key, content)|time": keyed fingerprints, never text, and not guessable without the key.
@@ -356,6 +358,18 @@ final class Bridge: NSObject, NSApplicationDelegate, UNUserNotificationCenterDel
     func showCall(_ j: [String: Any]) {
         guard let id = j["id"] as? String else { return }
         let state = j["state"] as? String ?? "ringing"
+        let pkg = j["pkg"] as? String ?? ""
+        if state == "ringing" { if id == ownedCall { ownedCall = "" } } // a new call reusing the dialer's notification id
+        else if id != ownedCall {
+            let dialedHere = ownedCall.isEmpty && Date().timeIntervalSince(dialedAt) < 30
+                && ["incallui", "dialer", "telecom"].contains { pkg.contains($0) }
+            guard dialedHere else {
+                // Answered or placed on the phone (or another app's ongoing call): nothing to show on the Mac.
+                if id == call.id { log("call \(state) on the phone; panel closed"); closeCall() }
+                return
+            }
+            ownedCall = id; dialedAt = .distantPast
+        }
         if call.id != id { call.pending = "" }
         call.id = id; call.state = state
         call.name = j["name"] as? String ?? "Unknown"; call.app = j["app"] as? String ?? "Phone"
@@ -390,6 +404,7 @@ final class Bridge: NSObject, NSApplicationDelegate, UNUserNotificationCenterDel
     func callAct(_ a: String) {
         stopRing()
         call.pending = a == "answer" ? "Answering on your phone…" : a == "decline" ? "Declining…" : "Ending…"
+        if a == "answer" { ownedCall = call.id }
         send(["t": "callact", "id": call.id, "act": a])
         if a != "answer" { DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.closeCall() } }
     }
@@ -434,7 +449,7 @@ final class Bridge: NSObject, NSApplicationDelegate, UNUserNotificationCenterDel
         if a.runModal() == .alertFirstButtonReturn { placeCall(number) }
     }
 
-    func placeCall(_ n: String) { log("dial sent"); send(["t": "dial", "number": n]) }
+    func placeCall(_ n: String) { log("dial sent"); dialedAt = Date(); send(["t": "dial", "number": n]) }
 
     @objc func askDiag() { log("diagnostics requested"); send(["t": "diag"]) }
 
@@ -553,6 +568,7 @@ final class Bridge: NSObject, NSApplicationDelegate, UNUserNotificationCenterDel
         case "hello":
             phone = j["name"] as? String ?? "Phone"; phoneVersion = j["version"] as? String ?? "older than 1.4"
             log("phone hello: \(phone), Kitbridge \(phoneVersion)"); refresh()
+            closeCall() // an end missed while disconnected; the phone re-sends any call still going right after hello
         case "diag":
             let f = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Kitbridge-phone.log")
             let state = (j["state"] as? [String: Any]).flatMap { try? JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys, .prettyPrinted]) }
@@ -611,6 +627,7 @@ final class Bridge: NSObject, NSApplicationDelegate, UNUserNotificationCenterDel
             UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
         case "notif_rm":
             guard let id = j["id"] as? String else { return }
+            if id == ownedCall { ownedCall = "" }
             if id == call.id { closeCall() }
             // Keep the fingerprint: apps often remove and re-post the same notification when refreshing it.
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
