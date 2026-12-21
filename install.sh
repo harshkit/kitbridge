@@ -1,9 +1,9 @@
 #!/bin/bash
 # Kitbridge one-line installer:
-#   curl -fsSL https://raw.githubusercontent.com/bhaveshdeveloper2007/kitbridge/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/harshkit/kitbridge/main/install.sh | bash
 # Installs the Mac app (menu bar, starts at login), then pairs your Android phone over Wi-Fi.
 set -euo pipefail
-REPO=bhaveshdeveloper2007/kitbridge
+REPO=harshkit/kitbridge
 [ "$(uname)" = Darwin ] || { echo "Run this on your Mac."; exit 1; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 echo "Downloading Kitbridge…"

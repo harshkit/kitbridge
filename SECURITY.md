@@ -6,7 +6,7 @@ Email **support@harshkit.com** with "Kitbridge security" in the subject. Please 
 
 ## Design
 
-**Pairing.** The Mac stores its random 256-bit pairing key in the macOS Keychain. Android wraps its copy using a non-exportable AES key in Android Keystore. `setup.sh` transfers the key once over adb, through an activity protected by `android.permission.DUMP`, a permission the adb shell holds and ordinary apps cannot get. Existing installations import their legacy key on first launch after upgrading; the Mac deletes its legacy mode-0600 file only after a successful Keychain write. If Keychain is unavailable, the Mac retains the mode-0600 file fallback. Android retains the app-private legacy key in memory if Keystore migration fails, and logs that migration failure rather than discarding the pairing.
+**Pairing.** The Mac stores its random 256-bit pairing key in the macOS Keychain. Android wraps its copy using a non-exportable AES key in Android Keystore. `setup.sh` transfers the key once over adb, through an activity protected by `android.permission.DUMP`, a permission the adb shell holds and ordinary apps cannot get. Existing installations import their legacy key on first launch after upgrading; the Mac deletes its legacy mode-0600 file only after a successful Keychain write. If the Keychain can't be written or read back, the Mac keeps the mode-0600 file so the phone stays paired. Android retains the app-private legacy key in memory if Keystore migration fails, and logs that migration failure rather than discarding the pairing.
 
 **Handshake (every connection).**
 

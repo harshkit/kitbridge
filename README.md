@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/icon.png" width="128" alt="Kitbridge app icon: a folded mint and violet K"></p>
+<p align="center"><img src="assets/icon.png" width="128" alt="Kitbridge app icon: a silver and a blue-purple link interlocked"></p>
 
 <h1 align="center">Kitbridge</h1>
 
@@ -9,14 +9,14 @@ Calls, messages and notifications on your Mac. OTP codes copied for you. One cli
 Free, open source, end-to-end encrypted, and it never touches the internet.</p>
 
 <p align="center">
-  <a href="https://github.com/bhaveshdeveloper2007/kitbridge/releases/latest"><img src="https://img.shields.io/github/v/release/bhaveshdeveloper2007/kitbridge?label=download&color=5e5ce6" alt="Latest release"></a>
+  <a href="https://github.com/harshkit/kitbridge/releases/latest"><img src="https://img.shields.io/github/v/release/harshkit/kitbridge?label=download&color=5e5ce6" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/Android-13%2B-3ddc84?logo=android&logoColor=white" alt="Android 13+">
   <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14+">
   <img src="https://img.shields.io/badge/encryption-X25519%20%2B%20AES--256--GCM-2ea44f" alt="X25519 + AES-256-GCM">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
-<p align="center"><a href="#install-one-line">Install</a> · <a href="#features">Features</a> · <a href="#how-it-works">How it works</a> · <a href="SECURITY.md">Security</a> · <a href="PRIVACY.md">Privacy</a></p>
+<p align="center"><a href="https://www.harshkit.com/apps/kitbridge/">Website</a> · <a href="#install-one-line">Install</a> · <a href="#features">Features</a> · <a href="#how-it-works">How it works</a> · <a href="SECURITY.md">Security</a> · <a href="PRIVACY.md">Privacy</a></p>
 
 ---
 
@@ -29,14 +29,14 @@ iPhone owners get Continuity for free: texts on the Mac, codes that paste themse
 On your Mac:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/bhaveshdeveloper2007/kitbridge/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/harshkit/kitbridge/main/install.sh | bash
 ```
 
 It installs the Mac app (menu bar, starts at login), then pairs your phone. Use **Settings → Developer options → Wireless debugging → Pair device with pairing code** once, or connect the phone by USB and run `setup.sh`. With USB debugging enabled, setup also creates an ADB reverse tunnel so the app can connect over the cable when Wi-Fi is unavailable. Leave the cable connected to keep that fallback active.
 
 **Requirements:** a Mac on macOS 14 or later and an Android phone on Android 13 or later. For normal use, put both devices on the same Wi-Fi; USB ADB reverse is a fallback when the cable is attached and setup has run. Wireless call audio needs an authorized ADB connection and a phone that supports Android call-audio redirection. You can either leave paired Wireless debugging on, or connect by USB once and choose **Settings → Set up Wi-Fi fallback using USB**; that starts ADB TCP on port 5555 so the separate Wireless debugging toggle can be off. Keep USB debugging enabled, use a trusted network, and repeat setup after the phone or ADB restarts. When the Mac can reach the phone directly, live call PCM uses a per-call AES-GCM encrypted Wi-Fi stream; if the network blocks that direct stream, Kitbridge falls back to the ADB audio tunnel. The direct stream works on a shared LAN or a routed private VPN such as Tailscale, but does not currently relay audio over the public internet. If Wireless debugging is off and Wi-Fi ADB has not been set up, Android keeps cellular call audio on the phone and Kitbridge cannot route it to the Mac.
 
-Install the Android app directly from the [latest Kitbridge release](https://github.com/bhaveshdeveloper2007/kitbridge/releases/latest/download/Kitbridge.apk). The release also contains the Mac app and the checksums used by the installer.
+Install the Android app directly from the [latest Kitbridge release](https://github.com/harshkit/kitbridge/releases/latest/download/Kitbridge.apk). The release also contains the Mac app and the checksums used by the installer.
 
 For supported cellular calls, the call panel's route menu selects **Kitbridge / Mac**, **Phone earpiece**, or **Phone speaker** while the call is active. Kitbridge / Mac sends the Mac microphone to the call and plays the caller through the Mac's selected output; the phone call speaker and microphone are temporarily silenced and restored when switching back. Phone routes return audio and microphone handling to Android. Android call-audio redirection and in-call route controls vary by phone vendor. On first use, allow Kitbridge microphone access in macOS. Use a headset to avoid echo. App calls such as WhatsApp continue to use their own audio route.
 
@@ -98,7 +98,7 @@ What it doesn't protect against, and the exact design, is in [SECURITY.md](SECUR
 ## Build from source
 
 ```bash
-git clone https://github.com/bhaveshdeveloper2007/kitbridge && cd kitbridge
+git clone https://github.com/harshkit/kitbridge && cd kitbridge
 ./mac/build.sh          # builds and installs the Mac app (needs Xcode and Rust)
 ./setup.sh              # builds the Android app and pairs your phone (needs JDK 17 + Android SDK)
 ./mac/test/run.sh       # security tests against the running Mac app
@@ -123,7 +123,7 @@ Install the Android build tools with `brew install openjdk@17 && brew install --
 - Drop files between phone and Mac (AirDrop-style)
 - One-click hotspot from the Mac menu bar
 
-Ideas and bug reports are welcome in [Issues](https://github.com/bhaveshdeveloper2007/kitbridge/issues).
+Ideas and bug reports are welcome in [Issues](https://github.com/harshkit/kitbridge/issues).
 
 ## License
 

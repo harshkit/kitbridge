@@ -93,6 +93,7 @@ enum Input {
 
 pub struct Session {
     stop: Arc<AtomicBool>,
+    mac_mic_muted: Arc<AtomicBool>,
     control: SyncSender<Input>,
     thread: Option<JoinHandle<()>>,
 }
@@ -103,21 +104,24 @@ impl Session {
         on_event: impl Fn(SessionEvent) + Send + Sync + 'static,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let mac_mic_muted = Arc::new(AtomicBool::new(config.mute_mac_mic));
         let (control, commands) = mpsc::sync_channel(8);
         let events: Events = Arc::new(on_event);
         let spawned = {
             let stop = Arc::clone(&stop);
+            let mac_mic_muted = Arc::clone(&mac_mic_muted);
             let events = Arc::clone(&events);
             thread::Builder::new()
                 .name("call-audio".into())
                 .spawn(move || {
-                    let error = run(&config, &stop, &events, commands).err();
+                    let error = run(&config, &stop, &mac_mic_muted, &events, commands).err();
                     events(SessionEvent::Stopped { error });
                 })
         };
         match spawned {
             Ok(thread) => Self {
                 stop,
+                mac_mic_muted,
                 control,
                 thread: Some(thread),
             },
@@ -127,6 +131,7 @@ impl Session {
                 });
                 Self {
                     stop,
+                    mac_mic_muted,
                     control,
                     thread: None,
                 }
@@ -143,6 +148,11 @@ impl Session {
         if matches!(route, "mac" | "speaker" | "earpiece") {
             let _ = self.control.try_send(Input::Route(route.to_owned()));
         }
+    }
+
+    /// Applies to the next microphone chunk; muted calls keep sending silence.
+    pub fn set_mac_mic_muted(&self, muted: bool) {
+        self.mac_mic_muted.store(muted, Ordering::SeqCst);
     }
 
     pub fn record_start(&self, path: PathBuf) {
@@ -178,6 +188,7 @@ struct Playback {
 fn run(
     config: &SessionConfig,
     stop: &Arc<AtomicBool>,
+    mac_mic_muted: &AtomicBool,
     events: &Events,
     commands: mpsc::Receiver<Input>,
 ) -> Result<(), String> {
@@ -305,7 +316,8 @@ fn run(
                 }
             }
             Ok(Input::Microphone(chunk)) => {
-                microphone_level = if config.mute_mac_mic {
+                let muted = mac_mic_muted.load(Ordering::SeqCst);
+                microphone_level = if muted {
                     0.0
                 } else {
                     rms(&chunk)
@@ -315,7 +327,7 @@ fn run(
                         &mut link,
                         secure_key.as_ref(),
                         &chunk,
-                        config.mute_mac_mic,
+                        muted,
                         recorder.as_mut(),
                     ) {
                         break Err(error);

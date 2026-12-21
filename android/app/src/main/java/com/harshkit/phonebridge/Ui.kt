@@ -329,7 +329,7 @@ class MainActivity : KitActivity() {
         val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         head.addView(ImageView(this).apply { setImageResource(R.mipmap.ic_launcher) },
             LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(9) })
-        head.addView(text("LumaLink", 27f, Color.WHITE, HEAVY), LinearLayout.LayoutParams(0, -2, 1f))
+        head.addView(text("Kitbridge", 27f, Color.WHITE, HEAVY), LinearLayout.LayoutParams(0, -2, 1f))
         pill = text("", 13f, Color.WHITE, BOLD).apply { setPadding(dp(12), dp(6), dp(12), dp(6)) }
         head.addView(pill)
         col.addView(head, lp(top = 2, bottom = 14))
@@ -645,7 +645,7 @@ class HistoryActivity : KitActivity() {
                 setOnClickListener { _ -> History.remove(kind, items.getJSONObject(i).optLong("t")); render() }
             })
             if (kind == "clip" && !it.optBoolean("img")) row.setOnClickListener { _ ->
-                getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(android.content.ClipData.newPlainText("LumaLink", it.optString("text")))
+                getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(android.content.ClipData.newPlainText("Kitbridge", it.optString("text")))
                 Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
             }
             group.addView(row)

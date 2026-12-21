@@ -74,6 +74,9 @@ fn run() -> Result<(), String> {
             if let Some(route) = command.trim().strip_prefix("route ") {
                 session.set_route(route);
             }
+            if let Some(muted) = command.trim().strip_prefix("mute ") {
+                session.set_mac_mic_muted(muted == "1");
+            }
             if let Some(path) = command.trim().strip_prefix("record-start ") {
                 if !path.is_empty() {
                     session.record_start(path.into());

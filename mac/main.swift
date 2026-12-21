@@ -24,38 +24,43 @@ let dir: URL = {
 }()
 let keyFile = dir.appendingPathComponent("key.hex")
 
-func loadKeyHex() -> String {
-    // Prefer the permission-restricted recovery copy. Some macOS keychain ACLs can block a
-    // background LaunchAgent while prompting for access, before the phone listener starts.
-    if let recovery = try? String(contentsOf: keyFile, encoding: .utf8),
-       recovery.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil {
-        return recovery
-    }
-    let keychainContext = LAContext()
-    keychainContext.interactionNotAllowed = true
+private func validKey(_ s: String?) -> String? {
+    s.flatMap { $0.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil ? $0 : nil }
+}
+
+private func readKeychainKey(interactive: Bool) -> (key: String?, status: OSStatus) {
+    let context = LAContext()
+    context.interactionNotAllowed = !interactive
     let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                 kSecAttrService as String: "dev.harshkit.kitbridge.pairing",
                                 kSecAttrAccount as String: "shared-key",
                                 kSecReturnData as String: true,
                                 kSecMatchLimit as String: kSecMatchLimitOne,
-                                kSecUseAuthenticationContext as String: keychainContext]
+                                kSecUseAuthenticationContext as String: context]
     var result: CFTypeRef?
-    let keychainStatus = SecItemCopyMatching(query as CFDictionary, &result)
-    if keychainStatus == errSecSuccess,
-       let data = result as? Data, let value = String(data: data, encoding: .utf8),
-       value.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil { return value }
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    return (validKey((result as? Data).flatMap { String(data: $0, encoding: .utf8) }), status)
+}
 
-    // Import an existing installation's key before retiring the old private file.
-    guard keychainStatus == errSecItemNotFound else {
-        log("pairing key unavailable: macOS Keychain denied non-interactive access and no recovery key exists")
-        let value = SymmetricKey(size: .bits256).withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() }
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? Data(value.utf8).write(to: keyFile, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyFile.path)
-        return value
+/// The pairing key lives in the Keychain. A key.hex from an older version is moved there and deleted, but only
+/// once the Keychain is proven to hold the same key; otherwise the owner-only file keeps the phone paired.
+func loadKeyHex() -> String {
+    let file = validKey((try? String(contentsOf: keyFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines))
+    var stored = readKeychainKey(interactive: false)
+    if let file {
+        if stored.key != file { // the file is what the paired phone uses
+            saveKeyHexToKeychain(file)
+            stored = readKeychainKey(interactive: false)
+        }
+        if stored.key == file { try? FileManager.default.removeItem(at: keyFile) }
+        return file
     }
+    // A rebuilt app can need your approval to read its own item. Ask, rather than making a new key and losing the phone.
+    if stored.key == nil, stored.status != errSecItemNotFound { stored = readKeychainKey(interactive: true) }
+    if let key = stored.key { return key }
+    if stored.status != errSecItemNotFound { log("pairing key unavailable in Keychain (\(stored.status)); the phone must be paired again") }
     let hex = SymmetricKey(size: .bits256).withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() }
-    if !saveKeyHexToKeychain(hex) {
+    if stored.status != errSecItemNotFound || !saveKeyHexToKeychain(hex) {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: keyFile.path, contents: Data(hex.utf8), attributes: [.posixPermissions: 0o600])
     }
@@ -70,7 +75,9 @@ func saveKeyHexToKeychain(_ value: String) -> Bool {
                                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
                                kSecValueData as String: Data(value.utf8)]
     let status = SecItemAdd(item as CFDictionary, nil)
-    return status == errSecSuccess
+    guard status == errSecDuplicateItem else { return status == errSecSuccess }
+    let match = item.filter { [kSecClass as String, kSecAttrService as String, kSecAttrAccount as String].contains($0.key) }
+    return SecItemUpdate(match as CFDictionary, [kSecValueData as String: Data(value.utf8)] as CFDictionary) == errSecSuccess
 }
 
 /// Apple's login framework is private and may change. Check both entry points and the
@@ -410,7 +417,7 @@ private struct KitbridgeDashboard: View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 8) {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 42, height: 42)
-                Text("LumaLink").font(.system(size: 20, weight: .bold, design: .rounded))
+                Text("Kitbridge").font(.system(size: 20, weight: .bold, design: .rounded))
             }.padding(.top, 18).padding(.horizontal, 18)
             HStack(spacing: 10) {
                 Circle().fill(model.connected ? .mint : .orange).frame(width: 8, height: 8)
@@ -787,10 +794,10 @@ private struct KitbridgeDashboard: View {
             if let selected {
                 ContactAvatar(name: selected.name, photo: selected.photo, size: 86)
                 Text(selected.name).font(.title2.bold())
-                Text("+91 · (selected.dial.suffix(8)) · Mobile").font(.caption).foregroundStyle(.secondary)
+                Text(selected.dial).font(.caption).foregroundStyle(.secondary)
                 Button { onContactCall(selected) } label: { Label("Call", systemImage: "phone.fill").frame(width: 150) }
                     .buttonStyle(KitbridgeActionStyle(tint: .mint)).disabled(!model.connected || !call.id.isEmpty)
-                HStack { Text("Mobile"); Spacer(); Text(selected.dial).foregroundStyle(.secondary) }
+                HStack { Text("Phone"); Spacer(); Text(selected.dial).foregroundStyle(.secondary) }
                     .font(.caption).padding(12).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
                 Spacer()
                 Label(model.connected ? "Synced · \(model.contacts.count) contacts" : "Phone offline", systemImage: model.connected ? "checkmark" : "wifi.slash")
@@ -811,7 +818,7 @@ private struct KitbridgeDashboard: View {
                     Text("Call audio route").font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity, alignment: .leading)
                     Text("Use this Mac’s microphone and speakers, or switch audio back to the phone while a call is active.").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                     HStack(spacing: 4) {
-                        ForEach([(String("earpiece"), "Phone earpiece"), ("speaker", "Phone speaker"), ("mac", "LumaLink / Mac")], id: \.0) { route, title in
+                        ForEach([(String("earpiece"), "Phone earpiece"), ("speaker", "Phone speaker"), ("mac", "Kitbridge / Mac")], id: \.0) { route, title in
                             Button(title) { onRoute(route) }.buttonStyle(.plain).font(.caption.weight(.medium)).foregroundStyle(model.audioRoute == route ? .black : .secondary).frame(maxWidth: .infinity).padding(8).background(model.audioRoute == route ? .mint : .clear, in: RoundedRectangle(cornerRadius: 8))
                         }
                     }.padding(4).background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10)).padding(.top, 10)
@@ -877,7 +884,7 @@ private struct KitbridgeDashboard: View {
                 }
             }
             Menu {
-                routeItem("mac", title: "LumaLink / Mac", icon: "laptopcomputer.and.iphone")
+                routeItem("mac", title: "Kitbridge / Mac", icon: "laptopcomputer.and.iphone")
                 routeItem("earpiece", title: "Phone earpiece", icon: "iphone.gen3")
                 routeItem("speaker", title: "Phone speaker", icon: "speaker.wave.2")
             } label: {
@@ -913,7 +920,7 @@ private struct KitbridgeDashboard: View {
     }
 
     private func routeTitle(_ route: String) -> String {
-        switch route { case "speaker": return "Phone speaker"; case "earpiece": return "Phone earpiece"; default: return "LumaLink / Mac" }
+        switch route { case "speaker": return "Phone speaker"; case "earpiece": return "Phone earpiece"; default: return "Kitbridge / Mac" }
     }
 
     private func routeIcon(_ route: String) -> String {
@@ -1290,7 +1297,6 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
     var battery: Int? = nil, charging = false
     let call = CallModel()
     private let phoneContactsFile = dir.appendingPathComponent("phone-contacts.json")
-    private let notificationsFile = dir.appendingPathComponent("notifications.json")
     private let recentCallsFile = dir.appendingPathComponent("recent-calls.json")
     private var phoneContactsByDigits: [String: PhoneContactRecord] = [:]
     private var phoneContactsSyncBuffer: [String: PhoneContactRecord] = [:]
@@ -1310,6 +1316,11 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
     private var macAnswerRequestID: String?
     private var macAnswerAcceptedAt: Date?
     private var macAnswerAcceptedNumber = ""
+    // Like an iPhone: a call stays on the Mac only while it rings, or after you answered, dialled or moved it here.
+    private var ownedCalls = Set<String>()
+    private var dialedAt = Date.distantPast
+    private var lastCallEventAt = Date.distantPast
+    private var handsetCall: [String: Any]? // a call living on the phone; shown if you pick Mac audio on the phone
     private let cameraDecodeLock = NSLock()
     private var cameraDecodeInFlight = false
     private let cameraDecodeQueue = DispatchQueue(label: "kitbridge.phone-camera.decode", qos: .userInteractive)
@@ -1474,7 +1485,7 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
         }
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 700),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "LumaLink"
+        window.title = "Kitbridge"
         window.appearance = NSAppearance(named: .darkAqua)
         window.titlebarAppearsTransparent = true
         window.backgroundColor = NSColor(srgbRed: 0.052, green: 0.077, blue: 0.14, alpha: 1)
@@ -1508,14 +1519,14 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
         updateDashboard()
         let onCall = callPanel != nil
         item.button?.image = NSImage(systemSymbolName: onCall ? "phone.fill" : conn == nil ? "iphone.slash" : "iphone.radiowaves.left.and.right",
-                                     accessibilityDescription: "LumaLink")
+                                     accessibilityDescription: "Kitbridge")
         item.button?.contentTintColor = onCall ? .systemGreen : nil
         let m = NSMenu()
         // Avoid a default keyboard-selected row: it creates the large blue
         // focus wash as soon as the menu opens.
-        let open = m.addItem(withTitle: "Open LumaLink", action: #selector(openMainWindow), keyEquivalent: "")
+        let open = m.addItem(withTitle: "Open Kitbridge", action: #selector(openMainWindow), keyEquivalent: "")
         open.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
-        open.attributedTitle = NSAttributedString(string: "Open LumaLink", attributes: [.font: NSFont.systemFont(ofSize: 14, weight: .semibold), .foregroundColor: NSColor.labelColor])
+        open.attributedTitle = NSAttributedString(string: "Open Kitbridge", attributes: [.font: NSFont.systemFont(ofSize: 14, weight: .semibold), .foregroundColor: NSColor.labelColor])
         let card = NSMenuItem()
         let host = NSHostingView(rootView: DeviceCard(name: phone.isEmpty ? "Phone" : phone, connected: conn != nil,
                                                       battery: battery, charging: charging, onCall: callPanel != nil, version: phoneVersion))
@@ -1529,7 +1540,7 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
         let dial = m.addItem(withTitle: "Call a Number…", action: #selector(askNumber), keyEquivalent: "")
         dial.image = NSImage(systemSymbolName: "phone", accessibilityDescription: nil)
         dial.isEnabled = conn != nil
-        let def = m.addItem(withTitle: "Use LumaLink for Phone Links", action: #selector(claimTel), keyEquivalent: "")
+        let def = m.addItem(withTitle: "Use Kitbridge for Phone Links", action: #selector(claimTel), keyEquivalent: "")
         def.state = NSWorkspace.shared.urlForApplication(toOpen: URL(string: "tel:1")!)?.lastPathComponent == "Kitbridge.app" ? .on : .off
         m.addItem(.separator())
         if let ip = localIPv4() {
@@ -1608,17 +1619,17 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
     }
 
     private func loadDashboardHistory() {
-        if let data = try? Data(contentsOf: notificationsFile), let items = try? JSONDecoder().decode([KitbridgeNotification].self, from: data) {
-            dashboard.notifications = items
-        }
+        // Notification text can hold login codes, so it lives in memory only. Remove a file left by development builds.
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent("notifications.json"))
         if let data = try? Data(contentsOf: recentCallsFile), let items = try? JSONDecoder().decode([RecentCallEntry].self, from: data) {
             dashboard.recentCalls = items
         }
     }
 
     private func saveDashboardHistory() {
-        if let data = try? JSONEncoder().encode(dashboard.notifications) { try? data.write(to: notificationsFile, options: .atomic) }
-        if let data = try? JSONEncoder().encode(dashboard.recentCalls) { try? data.write(to: recentCallsFile, options: .atomic) }
+        guard let data = try? JSONEncoder().encode(dashboard.recentCalls) else { return }
+        try? data.write(to: recentCallsFile, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: recentCallsFile.path)
     }
 
     func clearNotifications() {
@@ -1873,7 +1884,7 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
         guard number.range(of: #"^\+?[0-9 ().\-]{3,32}$"#, options: .regularExpression) != nil else {
             return notice("This contact has an invalid number", "Choose another number saved for this contact.")
         }
-        log("contact call requested: \(name)")
+        log("contact call requested")
         placeCall(number)
     }
     @objc func openAlertSettings() {
@@ -1885,7 +1896,9 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
     func showCall(_ j: [String: Any]) {
         guard let id = j["id"] as? String else { return }
         let state = j["state"] as? String ?? "ringing"
+        lastCallEventAt = Date()
         if state == "ended" {
+            forgetCall(id)
             if id == call.id || call.app == "Phone" { closeCall() }
             return
         }
@@ -1895,6 +1908,21 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
             macAnswerAcceptedAt.map { Date().timeIntervalSince($0) < 30 } == true &&
             (macAnswerAcceptedNumber.isEmpty || incomingNumber.isEmpty ||
              macAnswerAcceptedNumber.filter(\.isNumber) == incomingNumber.filter(\.isNumber))
+        if state == "ringing" { ownedCalls.remove(id) } // a new call reusing the phone's stable call id
+        else if !ownedCalls.contains(id) {
+            let pkg = j["pkg"] as? String ?? ""
+            let phoneApp = incomingApp == "Phone" || ["incallui", "dialer", "telecom"].contains { pkg.contains($0) }
+            // The phone may report one call under two ids, so a phone call replacing an owned phone call is the same one.
+            let startedHere = macAudioCallID == id || (phoneApp && (acceptedAnswerMatches || macAnswerRequestID != nil
+                || Date().timeIntervalSince(dialedAt) < 30 || (ownedCalls.contains(call.id) && call.app == "Phone")))
+            guard startedHere else {
+                // Answered or placed on the phone (or another app's ongoing call): nothing to show on the Mac.
+                if phoneApp { handsetCall = j }
+                if id == call.id { log("call \(state) on the phone; panel closed"); closeCall() }
+                return
+            }
+            ownedCalls.insert(id)
+        }
         let previousID = call.id
         let previousState = call.state
         let wasStartedFromMac = previousID == macOutgoingCallID ||
@@ -1964,6 +1992,22 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
         presentCallPanel()
     }
 
+    private func forgetCall(_ id: String) {
+        ownedCalls.remove(id)
+        if handsetCall?["id"] as? String == id { handsetCall = nil }
+    }
+
+    /// After a reconnect the phone re-sends calls still going. Close a panel it stays silent about: its end was missed.
+    /// While voice is still streaming the call is clearly alive, so check again later.
+    private func closeStaleCall(since reconnect: Date) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.callPanel != nil, self.lastCallEventAt < reconnect else { return }
+            if self.call.audioLive { return self.closeStaleCall(since: reconnect) }
+            self.ownedCalls.removeAll()
+            self.closeCall()
+        }
+    }
+
     private func presentCallPanel() {
         if callPanel != nil { return }
         if let old = shownPanel {
@@ -2010,7 +2054,7 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
             toggleCallRecording()
             return
         }
-        if a == "answer" { macAnswerRequestID = call.id }
+        if a == "answer" { macAnswerRequestID = call.id; ownedCalls.insert(call.id) }
         stopRing()
         if a.hasPrefix("dtmf:") {
             let digit = String(a.dropFirst(5))
@@ -2234,6 +2278,7 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
         var environment = ProcessInfo.processInfo.environment
         environment["KITBRIDGE_MUTE_PHONE_MIC"] = (UserDefaults.standard.object(forKey: "mutePhoneMicForMacAudio") as? Bool ?? true) ? "1" : "0"
         environment["KITBRIDGE_MUTE_MAC_MIC"] = macMicMuted ? "1" : "0"
+        call.macMicMuted = macMicMuted // a mute kept from the last call must show on the button
         environment["KITBRIDGE_CALL_ROUTE"] = callAudioRoute
         if let phoneADBAddress { environment["KITBRIDGE_PHONE_ADDRESS"] = phoneADBAddress }
         audioFailureReason = nil
@@ -2331,6 +2376,7 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
         UserDefaults.standard.set(muted, forKey: "macMicMuted")
         call.macMicMuted = muted
         dashboard.macMicMuted = muted
+        if let input = audioInput { try? input.fileHandleForWriting.write(contentsOf: Data("mute \(muted ? 1 : 0)\n".utf8)) }
         refresh()
     }
 
@@ -2376,7 +2422,7 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
         NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.messageText = "Call \(number)?"
-        a.informativeText = "Your phone (\(phone)) will place the call. Talk on your phone or its earbuds."
+        a.informativeText = "Your phone (\(phone)) will place the call."
         a.addButton(withTitle: "Call"); a.addButton(withTitle: "Cancel")
         // Return means Cancel here: a link fired while you're typing must never turn Enter into a call.
         a.buttons[0].keyEquivalent = ""; a.buttons[1].keyEquivalent = "\r"
@@ -2384,6 +2430,7 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
     }
 
     func placeCall(_ n: String) {
+        dialedAt = Date()
         macAudioCallID = macOutgoingCallID
         macAnswerRequestID = nil
         call.id = macOutgoingCallID; call.dialedNumber = n; call.callerNumber = n; call.name = phoneContactName(for: n) ?? macContactName(for: n) ?? n; call.app = "Phone"
@@ -2410,6 +2457,7 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
         }
         if addingToCall, call.advancedControls {
             call.pending = "Calling a second number…"
+            dialedAt = Date()
             recordRecentCall(number: number, direction: "outgoing")
             send(["t": "dial", "number": number])
         } else { placeCall(number) }
@@ -2542,6 +2590,7 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
         case "call":
             showCall(j)
         case "call.removed":
+            forgetCall(j["id"] as? String ?? "")
             if (j["id"] as? String) == call.id {
                 if j["remaining"] as? Bool == true {
                     call.pending = "Updating call…"
@@ -2587,7 +2636,12 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
                 refresh()
             }
         case "call_audio_route":
-            if let route = j["route"] as? String { setCallAudioRoute(route) }
+            if let route = j["route"] as? String {
+                if route == "mac", callPanel == nil, let handset = handsetCall, let id = handset["id"] as? String {
+                    macAudioCallID = id // moved to the Mac from the phone: show it here with Mac audio
+                    showCall(handset)
+                } else { setCallAudioRoute(route) }
+            }
         case "dialed":
             let how = j["how"] as? String ?? (j["ok"] as? Bool == true ? "placed" : "error")
             log("dial result: \(how)")
@@ -2601,6 +2655,7 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
         case "hello":
             phone = j["name"] as? String ?? "Phone"; phoneVersion = j["version"] as? String ?? "older than 1.4"
             log("phone hello: \(phone), Kitbridge \(phoneVersion)")
+            closeStaleCall(since: Date())
             if let observedMacLockState { send(["t": "mac.state", "state": observedMacLockState, "at": Date().timeIntervalSince1970]) }
             refresh()
         case "mac.lockRequest":
@@ -2771,11 +2826,12 @@ private final class CallPanelDragView: NSView {
 }
 
 if CommandLine.arguments.dropFirst().first == "--test" {
-    assert(findCode("Your OTP is 482913. Do not share") == "482913")
-    assert(findCode("G-123456 is your Google verification code") == "123456")
-    assert(findCode("Use 734 821 to sign in") == "734821")
-    assert(findCode("Paid ₹1500 at Swiggy") == nil)
-    assert(findCode("Meeting at 1030") == nil)
+    // precondition, not assert: assert is compiled out of the optimised test build.
+    precondition(findCode("Your OTP is 482913. Do not share") == "482913")
+    precondition(findCode("G-123456 is your Google verification code") == "123456")
+    precondition(findCode("Use 734 821 to sign in") == "734821")
+    precondition(findCode("Paid ₹1500 at Swiggy") == nil)
+    precondition(findCode("Meeting at 1030") == nil)
     print("ok"); exit(0)
 }
 

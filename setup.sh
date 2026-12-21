@@ -6,12 +6,16 @@ set -euo pipefail
 cd "$(dirname "$0")"
 P=com.harshkit.phonebridge
 KEY_SERVICE=dev.harshkit.kitbridge.pairing
-KEY=$(security find-generic-password -s "$KEY_SERVICE" -a shared-key -w 2>/dev/null || true)
-if [ -z "$KEY" ]; then
-  for KEY_FILE in "$HOME/Library/Application Support/Kitbridge/key.hex" "$HOME/Library/Application Support/PhoneBridge/key.hex"; do
-    if [ -f "$KEY_FILE" ]; then KEY=$(cat "$KEY_FILE"); break; fi
-  done
-fi
+read_key() { # same order as the app: a key.hex not yet moved to the Keychain, the Keychain, then the pre-rename file
+  local data="$HOME/Library/Application Support"
+  [ -f "$data/Kitbridge/key.hex" ] && { cat "$data/Kitbridge/key.hex"; return; }
+  security find-generic-password -s "$KEY_SERVICE" -a shared-key -w 2>/dev/null && return
+  [ -f "$data/PhoneBridge/key.hex" ] && cat "$data/PhoneBridge/key.hex"
+  return 0
+}
+echo "If macOS asks to let \"security\" use the Kitbridge pairing key, enter your Mac password and choose Allow."
+KEY=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do KEY=$(read_key); [ -n "$KEY" ] && break; sleep 0.5; done
 ask() { read -r -p "$1" REPLY </dev/tty; echo "$REPLY"; }
 
 [ -n "$KEY" ] || { echo "Start Kitbridge on the Mac first (it creates the pairing key)."; exit 1; }
