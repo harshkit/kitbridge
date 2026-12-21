@@ -85,6 +85,7 @@ class KitbridgeInCallService : InCallService() {
             Call.STATE_DISCONNECTED, Call.STATE_DISCONNECTING -> "ended"
             else -> "active"
         }
+        if (state != "ended" && !Link.on("calls")) return
         val capabilities = call.details.callCapabilities
         val can = org.json.JSONArray().apply {
             if (state == "ringing") { put("answer"); put("decline") }

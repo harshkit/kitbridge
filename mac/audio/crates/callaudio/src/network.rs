@@ -328,6 +328,9 @@ fn automatic(adb: &Adb, devices: &[AdbDevice], prefs: &ConnectionPrefs) -> Resul
         ),
         Err(reason) => log::debug!("logName=tailscaleSkipped, reason={reason:?}"),
     }
+    // Discovery only finds the current port of the phone Kitbridge is paired and connected with.
+    // Never let adb connect to any other device that happens to answer.
+    candidates.retain(|(address, _)| same_host(address, prefs.wifi_address.as_deref()));
     let mut last_error = None;
     for (address, via) in candidates {
         if answers(&address) {
@@ -338,6 +341,11 @@ fn automatic(adb: &Adb, devices: &[AdbDevice], prefs: &ConnectionPrefs) -> Resul
         }
     }
     Err(last_error.unwrap_or(usb_failure))
+}
+
+fn same_host(address: &str, phone: Option<&str>) -> bool {
+    let host = |address: &str| address.rsplit_once(':').map(|(host, _)| host.to_owned());
+    phone.is_some_and(|phone| host(phone).is_some() && host(phone) == host(address))
 }
 
 /// Connects adb to `address` (or reuses a live connection) and waits for the
@@ -514,6 +522,15 @@ mod tests {
         assert!(normalize_address("10.0.0.2:0").is_err());
         assert!(normalize_address("10.0.0.2:http").is_err());
         assert!(normalize_address("evil;rm -rf").is_err());
+    }
+
+    #[test]
+    fn discovery_is_limited_to_the_paired_phone() {
+        let phone = Some("192.168.1.20:5555");
+        assert!(same_host("192.168.1.20:37123", phone));
+        assert!(!same_host("192.168.1.2:5555", phone));
+        assert!(!same_host("192.168.1.1:5555", phone));
+        assert!(!same_host("192.168.1.20:37123", None));
     }
 
     #[test]

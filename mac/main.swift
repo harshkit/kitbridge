@@ -1441,6 +1441,12 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
         return true
     }
 
+    /// Asks macOS, so it is right even if Kitbridge started while the screen was locked.
+    private var macScreenIsLocked: Bool {
+        observedMacLockState == "locked" ||
+            (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true
+    }
+
     @objc private func macScreenLocked(_ notification: Notification) {
         observedMacLockState = "locked"
         UserDefaults.standard.set("locked", forKey: "lastObservedMacLockState")
@@ -1812,16 +1818,19 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: phoneContactsFile.path)
     }
 
+    private var phoneContactsPhotoBytes = 0
     private func receivePhoneContacts(_ j: [String: Any]) {
-        if j["reset"] as? Bool == true { phoneContactsSyncBuffer = [:]; receivingPhoneContacts = true }
+        if j["reset"] as? Bool == true { phoneContactsSyncBuffer = [:]; phoneContactsPhotoBytes = 0; receivingPhoneContacts = true }
         guard receivingPhoneContacts else { return }
         for item in j["items"] as? [[String: String]] ?? [] {
             let digits = (item["number"] ?? "").filter(\.isNumber)
             let name = (item["name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let dial = (item["dial"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let photo = item["photo"].flatMap { $0.utf8.count <= 200_000 ? $0 : nil } // a small portrait
+            var photo = item["photo"].flatMap { $0.utf8.count <= 200_000 ? $0 : nil } // a small portrait
+            if phoneContactsPhotoBytes + (photo?.utf8.count ?? 0) > 64_000_000 { photo = nil }
             if (7...20).contains(digits.count) && !name.isEmpty && phoneContactsSyncBuffer.count < 20_000 {
-                phoneContactsSyncBuffer[digits] = PhoneContactRecord(name: String(name.prefix(200)), dial: dial.isEmpty ? digits : dial, photo: photo)
+                phoneContactsSyncBuffer[digits] = PhoneContactRecord(name: String(name.prefix(200)), dial: dial.isEmpty ? digits : String(dial.prefix(64)), photo: photo)
+                phoneContactsPhotoBytes += photo?.utf8.count ?? 0
             }
         }
         guard j["done"] as? Bool == true else { return }
@@ -1913,8 +1922,9 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
             macAnswerAcceptedAt.map { Date().timeIntervalSince($0) < 30 } == true &&
             (macAnswerAcceptedNumber.isEmpty || incomingNumber.isEmpty ||
              macAnswerAcceptedNumber.filter(\.isNumber) == incomingNumber.filter(\.isNumber))
-        if state == "ringing", callPanel == nil { ownedCalls.remove(id) } // a new call reusing the phone's stable call id
-        else if !ownedCalls.contains(id) {
+        if state == "ringing" { // always shown; without a panel it is a new call reusing the phone's stable call id
+            if callPanel == nil { ownedCalls.remove(id) }
+        } else if !ownedCalls.contains(id) {
             let pkg = j["pkg"] as? String ?? ""
             let phoneApp = incomingApp == "Phone" || ["incallui", "dialer", "telecom"].contains { pkg.contains($0) }
             // The phone may report one call under two ids, so a phone call replacing an owned phone call is the same one.
@@ -2650,7 +2660,7 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
         case "call_audio_route":
             if let route = j["route"] as? String {
                 // Nobody at this Mac to notice: don't let the phone open its microphone while the screen is locked.
-                if route == "mac", observedMacLockState == "locked" { log("Mac audio refused: screen locked"); return }
+                if route == "mac", macScreenIsLocked { log("Mac audio refused: screen locked"); return }
                 if route == "mac", callPanel == nil, let handset = handsetCall, let id = handset["id"] as? String {
                     macAudioCallID = id // moved to the Mac from the phone: show it here with Mac audio
                     showCall(handset)
