@@ -1,5 +1,6 @@
 .DS_Store
 build/
+mac/audio/target/
 .gradle/
 local.properties
 *.apk

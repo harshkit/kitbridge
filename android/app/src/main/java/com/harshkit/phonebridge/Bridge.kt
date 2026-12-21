@@ -3,14 +3,18 @@ package com.harshkit.phonebridge
 import android.Manifest
 import android.app.Activity
 import android.app.Notification
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
+import android.database.ContentObserver
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Typeface
 import android.net.Uri
 import android.net.nsd.NsdManager
@@ -21,10 +25,14 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.Settings
+import android.provider.ContactsContract
+import android.provider.CallLog
 import android.provider.Telephony
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Base64
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -34,6 +42,7 @@ import android.widget.Toast
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -48,6 +57,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.concurrent.thread
@@ -83,7 +94,56 @@ object Link {
         e.putInt("n_$k", count(k) + 1).apply()
     }
     fun on(k: String) = prefs.getBoolean("master", true) && prefs.getBoolean(k, true)
-    private fun key() = prefs.getString("key", null)?.let { SecretKeySpec(hex(it), "AES") }
+    /** Keep the pairing secret encrypted at rest with a non-exportable Android Keystore key. */
+    @Synchronized fun storePairingKey(value: String): Boolean = runCatching {
+        require(value.matches(Regex("[0-9a-f]{64}")))
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, pairingWrappingKey())
+        val encrypted = cipher.iv + cipher.doFinal(hex(value))
+        check(prefs.edit().putString("key_enc", Base64.encodeToString(encrypted, Base64.NO_WRAP))
+            .remove("key").commit()) { "pairing key could not be saved" }
+    }.isSuccess
+
+    @Synchronized private fun key(): SecretKeySpec? {
+        val stored = prefs.getString("key_enc", null)
+        if (stored != null) {
+            return runCatching {
+                val blob = Base64.decode(stored, Base64.NO_WRAP)
+                require(blob.size > 12)
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, pairingWrappingKey(), GCMParameterSpec(128, blob, 0, 12))
+                SecretKeySpec(cipher.doFinal(blob, 12, blob.size - 12), "AES")
+            }.getOrNull()
+        }
+        // One-time migration for existing installations. Leave the old preference intact if
+        // Keystore encryption fails so an upgrade never silently unpairs the phone.
+        val legacy = prefs.getString("key", null) ?: return null
+        val migrated = runCatching {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, pairingWrappingKey())
+            val encrypted = cipher.iv + cipher.doFinal(hex(legacy))
+            prefs.edit().putString("key_enc", Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                .remove("key").apply()
+            SecretKeySpec(hex(legacy), "AES")
+        }
+        if (migrated.isFailure) android.util.Log.w("Kitbridge", "Pairing key migration to Android Keystore failed; retaining the existing app-private key")
+        return migrated.getOrElse { SecretKeySpec(hex(legacy), "AES") }
+    }
+
+    private fun pairingWrappingKey(): SecretKey {
+        val store = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (store.getKey("kitbridge-pairing-wrap", null) as? SecretKey)?.let { return it }
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
+            init(KeyGenParameterSpec.Builder("kitbridge-pairing-wrap",
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .setRandomizedEncryptionRequired(true)
+                .build())
+            generateKey()
+        }
+    }
 
     fun start(c: Context) {
         synchronized(this) { if (started) return; started = true }
@@ -100,10 +160,21 @@ object Link {
                     if (key() == null) { status = "Not paired — run setup.sh on the Mac"; nap(3000); continue }
                     if (!prefs.getBoolean("master", true)) { status = "Bridge off"; nap(2000); continue }
                     val h = prefs.getString("host", null)
-                    if (h != null) runCatching { connect(h, PORT); wait = 2000L } // returns when the link ends
+                    if (h != null) try {
+                        connect(h, PORT); wait = 2000L // returns when the link ends
+                    } catch (e: Exception) {
+                        android.util.Log.w("Kitbridge", "Mac connection to $h failed: ${e.javaClass.simpleName}: ${e.message}")
+                    }
+                    // Optional ADB reverse tunnel: USB debugging maps this loopback port to the Mac listener.
+                    try {
+                        connect("127.0.0.1", USB_PORT); wait = 2000L
+                    } catch (e: Exception) {
+                        android.util.Log.d("Kitbridge", "USB tunnel unavailable: ${e.javaClass.simpleName}")
+                    }
                     status = "Looking for Mac…"
                     // Ask the Wi-Fi "where's my Mac?" (answers in milliseconds), then Bonjour as a fallback.
                     val found = findByBroadcast() ?: runCatching { discover().first }.getOrNull()
+                    if (found != null) android.util.Log.i("Kitbridge", "Verified Mac discovery at $found")
                     if (found != null && found != h) { prefs.edit().putString("host", found).apply(); continue }
                     status = "Looking for Mac… (not on this Wi-Fi?)"
                 } catch (e: Exception) {
@@ -116,6 +187,7 @@ object Link {
     }
 
     const val PORT = 47811
+    private const val USB_PORT = 47812
 
     /** "Phone Diagnostics" from the Mac menu: Kitbridge's own log lines plus permission states. Never other apps' logs. */
     private fun diagnostics(): JSONObject {
@@ -127,6 +199,7 @@ object Link {
             .put("version", runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull())
             .put("android", Build.VERSION.RELEASE)
             .put("CALL_PHONE", has(Manifest.permission.CALL_PHONE)).put("READ_LOGS", has(Manifest.permission.READ_LOGS))
+            .put("READ_CALL_LOG", has(Manifest.permission.READ_CALL_LOG))
             .put("RECEIVE_SMS", has(Manifest.permission.RECEIVE_SMS)).put("POST_NOTIFICATIONS", has(Manifest.permission.POST_NOTIFICATIONS))
             .put("overlay", Settings.canDrawOverlays(ctx))
             .put("batteryUnrestricted", ctx.getSystemService(android.os.PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName))
@@ -154,7 +227,11 @@ object Link {
     private fun nap(ms: Long) { wake.drainPermits(); wake.tryAcquire(ms, TimeUnit.MILLISECONDS) }
     fun kick() { if (!connected) wake.release() }
 
-    fun reconnect() { runCatching { sock?.close() } }
+    /** Close the current session and wake the retry loop immediately (e.g. after pairing changes). */
+    fun reconnect() {
+        runCatching { sock?.close() }
+        wake.release()
+    }
 
     /** Use a Mac code from the Mac's menu: its last address number (e.g. "36"), or a full IP. */
     fun useCode(code: String): Boolean {
@@ -294,20 +371,23 @@ object Link {
             val kp = kpg.generateKeyPair()
             val myPub = kp.public.encoded.takeLast(32).toByteArray()
             val hn = ByteArray(12).also(rnd::nextBytes)
-            writeFrame(o, hn + aes(Cipher.ENCRYPT_MODE, key()!!, hn, myPub))
+            val pairingKey = key() ?: throw IOException("Pairing key couldn't be read from secure storage")
+            writeFrame(o, hn + aes(Cipher.ENCRYPT_MODE, pairingKey, hn, myPub))
             val f = readFrame(i, max = 1024) // handshake replies are tiny; a spoofed "Mac" can't make us allocate 32 MB
-            val macPub = aes(Cipher.DECRYPT_MODE, key()!!, f.copyOf(12), f.copyOfRange(12, f.size)) // throws if not our Mac
+            val macPub = aes(Cipher.DECRYPT_MODE, pairingKey, f.copyOf(12), f.copyOfRange(12, f.size)) // throws if not our Mac
             if (macPub.size != 32) throw IOException("bad handshake")
             val ka = javax.crypto.KeyAgreement.getInstance("XDH")
             ka.init(kp.private)
             ka.doPhase(java.security.KeyFactory.getInstance("XDH").generatePublic(java.security.spec.X509EncodedKeySpec(X25519_SPKI + macPub)), true)
-            val sk = hkdf(salt = key()!!.encoded, ikm = ka.generateSecret(), info = "phonebridge-v2".toByteArray() + myPub + macPub)
+            val sk = hkdf(salt = pairingKey.encoded, ikm = ka.generateSecret(), info = "phonebridge-v2".toByteArray() + myPub + macPub)
             var rx = 0L
 
             sendQ.submit { tx = 0; session = SecretKeySpec(sk, "AES"); out = o }.get()
             send(JSONObject().put("t", "hello").put("name", deviceName())
                 .put("version", runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "?"))
             sendBattery(force = true)
+            PhoneContacts.syncNow()
+            PhoneCallLog.syncNow()
             thread { BridgeService.instance?.resync() } // catch up on anything posted while disconnected
             prefs.edit().putString("host", host).putInt("port", port).apply()
             status = "Connected to Mac ($host)"
@@ -327,6 +407,16 @@ object Link {
             val n = nonce(TO_MAC, tx++)
             writeFrame(o, n + aes(Cipher.ENCRYPT_MODE, k, n, j.toString().toByteArray()))
         } catch (e: Exception) { reconnect() }
+    }
+
+    fun queueMacSecurityAction(action: String) {
+        if (action !in setOf("mac.lockRequest", "mac.unlockConfirm")) return
+        if (connected) send(JSONObject().put("t", action))
+        else {
+            prefs.edit().putString("pendingMacSecurityAction", action)
+                .putLong("pendingMacSecurityActionAt", System.currentTimeMillis()).apply()
+            start(ctx)
+        }
     }
 
     private fun nonce(dir: Byte, counter: Long) =
@@ -356,11 +446,49 @@ object Link {
     private fun handle(j: JSONObject) {
         when (j.optString("t")) {
             "pong" -> { rttMs = (System.nanoTime() - j.getLong("ts")) / 1_000_000; return }
-            "hello" -> { macName = j.optString("name"); publishShareShortcut(ctx); return }
+            "hello" -> {
+                macName = j.optString("name")
+                publishShareShortcut(ctx)
+                val pending = prefs.getString("pendingMacSecurityAction", null)
+                if (pending in setOf("mac.lockRequest", "mac.unlockConfirm")) {
+                    val queuedAt = prefs.getLong("pendingMacSecurityActionAt", 0L)
+                    val stillFresh = System.currentTimeMillis() - queuedAt in 0..60_000
+                    prefs.edit().remove("pendingMacSecurityAction").remove("pendingMacSecurityActionAt").apply()
+                    if (stillFresh) send(JSONObject().put("t", pending))
+                }
+                return
+            }
+            "mac.state" -> {
+                val state = j.optString("state")
+                if (state in setOf("locked", "unlocked")) {
+                    prefs.edit().putString("macLockState", state).putLong("macLockStateAt", j.optLong("at"))
+                        .remove("macLockResult").apply()
+                }
+                return
+            }
+            "mac.unlocked" -> {
+                val at = j.optLong("at", System.currentTimeMillis() / 1000)
+                prefs.edit().putString("macLockState", "unlocked").putLong("macLockStateAt", at)
+                    .putLong("macLastUnlockAt", at).putString("macLockResult", "").apply()
+                MacUnlockAlert.show(ctx, at)
+                return
+            }
+            "mac.lockResult" -> {
+                val message = j.optString("message")
+                prefs.edit().putString("macLockResult", if (j.optBoolean("ok")) "Lock requested" else message).apply()
+                return
+            }
             "callact" -> {
                 val id = j.optString("id"); val what = j.optString("act")
-                val ok = id.isNotEmpty() && what in setOf("answer", "decline", "hangup") && Calls.act(ctx, id, what)
+                val advanced = what in setOf("hold", "unhold", "merge", "dtmf", "mute", "speaker")
+                val ok = id.isNotEmpty() && if (advanced) KitbridgeInCallService.act(id, what, j.optString("digit"))
+                    else what in setOf("answer", "decline", "hangup") && KitbridgeInCallService.act(id, what).let { it || Calls.act(ctx, id, what) }
                 send(JSONObject().put("t", "callacted").put("id", id).put("act", what).put("ok", ok))
+                return
+            }
+            "audio_key" -> { AudioKeyProvider.key = j.optString("key"); return }
+            "call_audio_route" -> {
+                PhoneCallAudio.select(ctx, j.optString("route"), sendToMac = false)
                 return
             }
             "diag" -> { thread { send(diagnostics()) }; return }
@@ -368,6 +496,17 @@ object Link {
                 android.util.Log.i("Kitbridge", "Dial request received")
                 val r = Calls.dial(ctx, j.optString("number"))
                 send(JSONObject().put("t", "dialed").put("ok", r != "error").put("how", r)); return
+            }
+            "sync_contacts" -> { PhoneContacts.syncNow(); return }
+            "history" -> {
+                val kind = j.optString("kind", "calls")
+                if (kind in setOf("calls", "msgs")) send(JSONObject().put("t", "history").put("kind", kind).put("items", History.list(kind)))
+                return
+            }
+            "history_clear" -> {
+                val kind = j.optString("kind", "calls")
+                if (kind in setOf("calls", "msgs")) History.clear(kind)
+                return
             }
             "reply" -> {
                 val ok = Replies.send(ctx, j.getString("id"), j.getString("text"))
@@ -401,17 +540,124 @@ object Link {
 class BridgeService : NotificationListenerService() {
     companion object {
         @Volatile var instance: BridgeService? = null
+        private const val PHONE_CALL_ID = "kitbridge-sim-call"
         fun replyAction(n: Notification) = n.actions?.firstOrNull { a -> a.remoteInputs?.any { it.allowFreeFormInput } == true }
     }
 
+    @Suppress("DEPRECATION")
+    private val phoneStateListeners = mutableListOf<Pair<android.telephony.TelephonyManager, android.telephony.PhoneStateListener>>()
+    private var lastPhoneState = android.telephony.TelephonyManager.CALL_STATE_IDLE
+    private var lastPhoneNumber = ""
+    private val phoneStatesBySubscription = mutableMapOf<Int, Int>()
+    private val phoneNumbersBySubscription = mutableMapOf<Int, String>()
+
     override fun onListenerConnected() {
         instance = this
+        BlindNotice.sync(this)
         publishShareShortcut(this)
         Link.start(this)
         ClipWatch.start(this)
+        listenForPhoneCalls()
+        PhoneContacts.start(this)
+        PhoneCallLog.start(this)
     }
 
-    override fun onListenerDisconnected() { instance = null }
+    override fun onListenerDisconnected() {
+        phoneStateListeners.forEach { (manager, listener) ->
+            @Suppress("DEPRECATION")
+            runCatching { manager.listen(listener, android.telephony.PhoneStateListener.LISTEN_NONE) }
+        }
+        phoneStateListeners.clear()
+        phoneStatesBySubscription.clear()
+        phoneNumbersBySubscription.clear()
+        PhoneCallLog.stop(this)
+        instance = null
+    }
+
+    /** Some dialers don't publish a call notification the Mac can recognize. Report SIM call state directly. */
+    private fun listenForPhoneCalls() {
+        if (checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+            android.util.Log.w("Kitbridge", "Call panel unavailable: READ_PHONE_STATE not granted")
+            return
+        }
+        val manager = getSystemService(android.telephony.TelephonyManager::class.java)
+        val activeSubIds = runCatching {
+            getSystemService(android.telephony.SubscriptionManager::class.java)
+                .activeSubscriptionInfoList.orEmpty().map { it.subscriptionId }
+        }.getOrDefault(emptyList())
+        val targets = if (activeSubIds.isEmpty()) listOf(-1 to manager)
+            else activeSubIds.map { it to manager.createForSubscriptionId(it) }
+        targets.forEach { (subId, telephony) ->
+            @Suppress("DEPRECATION")
+            val callback = object : android.telephony.PhoneStateListener() {
+                override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+                    val number = phoneNumber.orEmpty().trim()
+                    phoneStatesBySubscription[subId] = state
+                    if (state == android.telephony.TelephonyManager.CALL_STATE_IDLE) phoneNumbersBySubscription.remove(subId)
+                    else if (number.isNotEmpty()) phoneNumbersBySubscription[subId] = number
+
+                    val ringingSub = phoneStatesBySubscription.entries.firstOrNull { it.value == android.telephony.TelephonyManager.CALL_STATE_RINGING }?.key
+                    val activeSub = phoneStatesBySubscription.entries.firstOrNull { it.value == android.telephony.TelephonyManager.CALL_STATE_OFFHOOK }?.key
+                    val selectedSub = ringingSub ?: activeSub
+                    val combinedState = when {
+                        ringingSub != null -> android.telephony.TelephonyManager.CALL_STATE_RINGING
+                        activeSub != null -> android.telephony.TelephonyManager.CALL_STATE_OFFHOOK
+                        else -> android.telephony.TelephonyManager.CALL_STATE_IDLE
+                    }
+                    val combinedNumber = selectedSub?.let { phoneNumbersBySubscription[it] }.orEmpty()
+                    if (combinedState == lastPhoneState && combinedNumber == lastPhoneNumber) return
+                    lastPhoneState = combinedState
+                    lastPhoneNumber = combinedNumber
+                    val callState = when (combinedState) {
+                        android.telephony.TelephonyManager.CALL_STATE_RINGING -> "ringing"
+                        android.telephony.TelephonyManager.CALL_STATE_OFFHOOK -> "active"
+                        else -> "ended"
+                    }
+                    if (combinedState == android.telephony.TelephonyManager.CALL_STATE_IDLE) {
+                        Calls.forget(PHONE_CALL_ID)
+                        PhoneCallLog.syncSoon()
+                    } else {
+                        Calls.remember(PHONE_CALL_ID, null, null, null, telecom = true)
+                    }
+                    sendPhoneCall()
+                    if (callState == "active") PhoneCallAudio.show(this@BridgeService)
+                    else PhoneCallAudio.dismiss(this@BridgeService)
+                }
+            }
+            @Suppress("DEPRECATION")
+            runCatching {
+                telephony.listen(callback, android.telephony.PhoneStateListener.LISTEN_CALL_STATE)
+                phoneStateListeners += telephony to callback
+            }.onFailure { android.util.Log.w("Kitbridge", "Call state listener failed for subscription $subId: ${it.javaClass.simpleName}") }
+        }
+        if (manager.callState == android.telephony.TelephonyManager.CALL_STATE_OFFHOOK) PhoneCallAudio.show(this)
+        else PhoneCallAudio.dismiss(this)
+    }
+
+    /** Reports the SIM call state last seen by the listener above. */
+    private fun sendPhoneCall() {
+        val number = lastPhoneNumber
+        val callState = when (lastPhoneState) {
+            android.telephony.TelephonyManager.CALL_STATE_RINGING -> "ringing"
+            android.telephony.TelephonyManager.CALL_STATE_OFFHOOK -> "active"
+            else -> "ended"
+        }
+        val contactName = PhoneContacts.nameForNumber(number)
+        android.util.Log.i("Kitbridge", "Phone call state: $callState; caller number ${if (number.isEmpty()) "unavailable" else "available"}; contact ${if (contactName == null) "unmatched" else "matched"}")
+        if (KitbridgeInCallService.roleHeld(this)) return
+        if (!Link.on("calls")) { // switched off mid-call: close the Mac's panel, but say nothing about who it was
+            if (callState == "ended") Link.send(JSONObject().put("t", "call").put("id", PHONE_CALL_ID).put("state", callState))
+            return
+        }
+        Link.send(JSONObject().put("t", "call").put("id", PHONE_CALL_ID).put("state", callState)
+            .put("app", "Phone")
+            .put("name", contactName ?: number.ifEmpty { "Unknown caller" })
+            .put("number", number)
+            .put("can", org.json.JSONArray().apply {
+                if (callState == "ringing") { put("answer"); put("decline") }
+                else if (callState == "active") put("hangup")
+            }))
+    }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) = forward(sbn, live = true)
 
@@ -419,8 +665,11 @@ class BridgeService : NotificationListenerService() {
      *  anything it already showed, so notifications that arrived while the link was down aren't lost. */
     fun resync() {
         val since = System.currentTimeMillis() - 10 * 60_000
-        runCatching { activeNotifications }.getOrNull()?.filter { it.postTime > since }?.sortedBy { it.postTime }
+        runCatching { activeNotifications }.getOrNull()?.filter { it.postTime > since || it.notification.category == Notification.CATEGORY_CALL }?.sortedBy { it.postTime }
             ?.forEach { runCatching { forward(it, live = false) } }
+        // The Mac closes a call it hears nothing about after a reconnect, however long the call has lasted.
+        if (lastPhoneState != android.telephony.TelephonyManager.CALL_STATE_IDLE) sendPhoneCall()
+        KitbridgeInCallService.resend()
     }
 
     /** The category if this notification may go to the Mac (your switches allow it), else null. */
@@ -469,7 +718,8 @@ class BridgeService : NotificationListenerService() {
     private fun lastMessageIsMine(n: Notification): Boolean {
         @Suppress("DEPRECATION") val msgs = n.extras.getParcelableArray(Notification.EXTRA_MESSAGES) ?: return false
         val last = msgs.lastOrNull() as? Bundle ?: return false
-        return last.getCharSequence("sender") == null && last.get("sender_person") == null
+        return last.getCharSequence("sender") == null &&
+            last.getParcelable("sender_person", android.app.Person::class.java) == null
     }
 
     private fun avatar(photo: android.graphics.drawable.Drawable?, icon: android.graphics.drawable.Drawable, size: Int = 192): String {
@@ -504,6 +754,8 @@ class BridgeService : NotificationListenerService() {
         val answer = extra(Notification.EXTRA_ANSWER_INTENT) ?: byLabel("answer", "accept")
         val decline = extra(Notification.EXTRA_DECLINE_INTENT) ?: byLabel("decline", "reject")
         val hangup = extra(Notification.EXTRA_HANG_UP_INTENT) ?: byLabel("hang up", "end call", "end")
+        val callerNumber = PhoneContacts.findNumber(title, text)
+        val callerName = callerNumber?.let(PhoneContacts::nameForNumber)
         val type = e.getInt(Notification.EXTRA_CALL_TYPE, 0) // 1 incoming, 2 ongoing, 3 screening
         // Samsung's dialer (observed on an S26, Android 17) marks a RINGING call as type 2 "ongoing", text
         // "Incoming call", with no Answer button (its own full-screen UI answers); dialling out is text
@@ -515,19 +767,24 @@ class BridgeService : NotificationListenerService() {
         val simRinging = ringingNow && runCatching {
             @Suppress("DEPRECATION") getSystemService(android.telephony.TelephonyManager::class.java).callState == android.telephony.TelephonyManager.CALL_STATE_RINGING
         }.getOrDefault(false)
+        // The SIM state listener uses a single stable ID. Reuse it for the
+        // system dialer's call notification too, so Answer acknowledgements,
+        // ringing updates, and the later OFFHOOK update refer to the same call.
+        val phoneStateCall = ringingNow && !KitbridgeInCallService.roleHeld(this)
+        val callId = if (phoneStateCall) PHONE_CALL_ID else sbn.key
         val state = when {
             simRinging || type == 1 || type == 3 || text.contains("incoming", true) || (answer != null && hangup == null) -> "ringing"
             listOf("calling", "dial", "connecting", "ringing").any { text.contains(it, true) } -> "dialing"
             else -> "active"
         }
         Calls.remember(sbn.key, answer, decline, hangup, telecom = ringingNow)
+        if (phoneStateCall) Calls.remember(PHONE_CALL_ID, answer, decline, hangup, telecom = true)
         if (live && state == "ringing") {
             Link.bump("calls")
-            History.add("calls", JSONObject().put("app", app).put("title", title).put("text", text))
         }
         android.util.Log.i("Kitbridge", "Call $state ($app)")
-        val j = JSONObject().put("t", "call").put("id", sbn.key).put("state", state).put("app", app).put("pkg", sbn.packageName)
-            .put("name", title.ifEmpty { app }).put("detail", text)
+        val j = JSONObject().put("t", "call").put("id", callId).put("state", state).put("app", app).put("pkg", sbn.packageName)
+            .put("name", callerName ?: title.ifEmpty { app }).put("number", callerNumber ?: "").put("detail", text)
             .put("since", if (state == "active" && n.`when` > 0) n.`when` else 0L)
             .put("can", org.json.JSONArray().apply {
                 val telecom = Calls.canTelecom(this@BridgeService) && ringingNow // Telecom only controls the phone's own SIM calls
@@ -567,6 +824,68 @@ class SmsReceiver : BroadcastReceiver() {
         // detection only. The message is shown on the Mac via the Messages app's notification (which can be replied to).
         Link.send(JSONObject().put("t", "otp").put("from", parts[0].displayOriginatingAddress)
             .put("text", parts.joinToString("") { it.displayMessageBody }))
+    }
+}
+
+/** Persistent in-call route controls in Android's notification shade. */
+object PhoneCallAudio {
+    private const val CHANNEL = "call-audio"
+    private const val NOTIFICATION_ID = 28
+    private const val ACTION = "com.harshkit.phonebridge.CALL_AUDIO_ROUTE"
+
+    fun show(context: Context) {
+        val app = context.applicationContext
+        if (Build.VERSION.SDK_INT >= 33 && app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+        val manager = app.getSystemService(android.app.NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= 26 && manager.getNotificationChannel(CHANNEL) == null) {
+            manager.createNotificationChannel(android.app.NotificationChannel(CHANNEL, "Call audio", android.app.NotificationManager.IMPORTANCE_LOW))
+        }
+        val route = app.getSharedPreferences("bridge", Context.MODE_PRIVATE).getString("callAudioRoute", "phone") ?: "phone"
+        val notification = Notification.Builder(app, CHANNEL)
+            .setSmallIcon(android.R.drawable.sym_action_call)
+            .setContentTitle("Kitbridge call audio")
+            .setContentText("Current route: ${label(route)} · tap an option to switch")
+            .setCategory(Notification.CATEGORY_CALL)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .addAction(action(app, "mac", "Kitbridge / Mac", 2801))
+            .addAction(action(app, "earpiece", "Phone earpiece", 2802))
+            .addAction(action(app, "speaker", "Phone speaker", 2803))
+            .build()
+        manager.notify(NOTIFICATION_ID, notification)
+    }
+
+    fun dismiss(context: Context) {
+        context.getSystemService(android.app.NotificationManager::class.java).cancel(NOTIFICATION_ID)
+    }
+
+    fun select(context: Context, route: String, sendToMac: Boolean) {
+        if (route !in setOf("mac", "earpiece", "speaker")) return
+        val app = context.applicationContext
+        app.getSharedPreferences("bridge", Context.MODE_PRIVATE).edit().putString("callAudioRoute", route).apply()
+        if (sendToMac) Link.send(JSONObject().put("t", "call_audio_route").put("route", route))
+        show(app)
+    }
+
+    private fun action(context: Context, route: String, title: String, requestCode: Int): Notification.Action {
+        val intent = Intent(context, CallAudioRouteReceiver::class.java).setAction(ACTION).putExtra("route", route)
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0
+        val pending = PendingIntent.getBroadcast(context, requestCode, intent, flags)
+        return Notification.Action.Builder(android.R.drawable.sym_action_call, title, pending).build()
+    }
+
+    private fun label(route: String) = when (route) {
+        "mac" -> "Kitbridge / Mac"
+        "speaker" -> "Phone speaker"
+        else -> "Phone earpiece"
+    }
+}
+
+class CallAudioRouteReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == "com.harshkit.phonebridge.CALL_AUDIO_ROUTE") {
+            PhoneCallAudio.select(context, intent.getStringExtra("route").orEmpty(), sendToMac = true)
+        }
     }
 }
 
@@ -654,7 +973,10 @@ object ClipWatch {
         Thread.sleep(3000)
         probeSkip = 0
         if (onScreen) return@thread
-        if (healthy) BlindNotice.hide(appCtx) else BlindNotice.show(appCtx)
+        // Some Android vendors don't emit the ClipboardService denial line in logcat even
+        // when READ_LOGS is granted. That makes this signal a false negative, not a missing
+        // permission. The setup reminder must follow the permission state, not logcat output.
+        BlindNotice.sync(appCtx)
     }
 
 
@@ -729,14 +1051,19 @@ fun publishShareShortcut(c: Context) = runCatching {
 /** "Turn on copy to Mac" — shown only while Android hasn't granted the log access the clipboard watcher needs. */
 object BlindNotice {
     private const val ID = 7
+    fun sync(c: Context) {
+        if (c.checkSelfPermission(Manifest.permission.READ_LOGS) == PackageManager.PERMISSION_GRANTED) hide(c)
+        else show(c)
+    }
     fun show(c: Context) {
+        if (c.checkSelfPermission(Manifest.permission.READ_LOGS) == PackageManager.PERMISSION_GRANTED) return hide(c)
         val nm = c.getSystemService(android.app.NotificationManager::class.java)
         nm.createNotificationChannel(android.app.NotificationChannel("setup", "Setup", android.app.NotificationManager.IMPORTANCE_DEFAULT))
         val open = android.app.PendingIntent.getActivity(c, 0, Intent(c, MainActivity::class.java), android.app.PendingIntent.FLAG_IMMUTABLE)
         nm.notify(ID, Notification.Builder(c, "setup")
             .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle("Turn on copy to Mac")
-            .setContentText("Tap, then choose Allow, so what you copy reaches your Mac.")
+            .setContentTitle("Clipboard sync needs setup")
+            .setContentText("Reconnect this phone to Kitbridge on your Mac to finish clipboard setup.")
             .setContentIntent(open).setAutoCancel(true).build())
     }
     fun hide(c: Context) = c.getSystemService(android.app.NotificationManager::class.java).cancel(ID)
@@ -800,6 +1127,25 @@ class SendActivity : Activity() {
 }
 
 /** Serves the last image the Mac copied, so it can sit on the Android clipboard as a content:// URI. */
+/**
+ * Hands the Mac's one-time call-audio key to the call-audio helper, which adb runs on this phone as the shell user.
+ * Only the shell (or root) may ask, and a key is given out once.
+ */
+class AudioKeyProvider : ContentProvider() {
+    override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
+        if (android.os.Binder.getCallingUid() !in setOf(2000, 0)) throw SecurityException("shell only")
+        if (method != "take") return null
+        return key?.takeIf { it.matches(Regex("[0-9a-f]{64}")) }?.let { Bundle().apply { putString("key", it) } }.also { key = null }
+    }
+    override fun onCreate() = true
+    override fun getType(uri: Uri): String? = null
+    override fun query(u: Uri, p: Array<String>?, s: String?, a: Array<String>?, o: String?) = null
+    override fun insert(u: Uri, v: ContentValues?) = null
+    override fun update(u: Uri, v: ContentValues?, s: String?, a: Array<String>?) = 0
+    override fun delete(u: Uri, s: String?, a: Array<String>?) = 0
+    companion object { @Volatile var key: String? = null }
+}
+
 class ImageProvider : ContentProvider() {
     override fun onCreate() = true
     override fun getType(uri: Uri) = Link.clipMime
@@ -816,6 +1162,127 @@ class ImageProvider : ContentProvider() {
  * (RemoteInput) on their notifications; we keep it and, when the Mac sends text, fire it exactly
  * as the notification shade would.
  */
+/** Reads Google/device contacts locally and syncs a private name-number index to the paired Mac. */
+object PhoneContacts {
+    private data class SyncedContact(val name: String, val dial: String, val photo: String?)
+    private val worker = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var index: Map<String, String> = emptyMap()
+    @Volatile private var photos: Map<String, String> = emptyMap()
+    @Volatile private var observer: ContentObserver? = null
+    private val lock = Any()
+
+    fun enabled() = Link.prefs.getBoolean("contacts_sync", true)
+
+    fun start(context: Context) {
+        if (!enabled() || context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return
+        synchronized(lock) {
+            if (observer == null) {
+                observer = object : ContentObserver(mainHandler) {
+                    private var pending: Runnable? = null
+                    override fun onChange(selfChange: Boolean) {
+                        pending?.let(mainHandler::removeCallbacks)
+                        pending = Runnable { syncNow() }.also { mainHandler.postDelayed(it, 1200) }
+                    }
+                }
+                context.contentResolver.registerContentObserver(ContactsContract.Contacts.CONTENT_URI, true, observer!!)
+            }
+        }
+        syncNow()
+    }
+
+    fun stop(context: Context) {
+        synchronized(lock) {
+            observer?.let { runCatching { context.contentResolver.unregisterContentObserver(it) } }
+            observer = null
+        }
+    }
+
+    fun syncNow() {
+        val context = Link.ctx
+        if (!enabled() || context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return
+        worker.execute {
+            val rows = LinkedHashMap<String, SyncedContact>()
+            val uri = ContactsContract.CommonDataKinds.Phone.CONTENT_URI
+            val projection = arrayOf(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                ContactsContract.CommonDataKinds.Phone.NUMBER, ContactsContract.CommonDataKinds.Phone.PHOTO_URI)
+            runCatching {
+                context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                    val nameCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME)
+                    val numberCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                    val photoCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.PHOTO_URI)
+                    while (cursor.moveToNext()) {
+                        val name = cursor.getString(nameCol)?.trim().orEmpty()
+                        val dial = cursor.getString(numberCol)?.trim().orEmpty()
+                        val digits = dial.filter(Char::isDigit)
+                        if (name.isNotEmpty() && digits.length in 7..15) {
+                            val photoUri = cursor.getString(photoCol)
+                            rows[digits] = SyncedContact(name, dial, photoUri?.let { contactThumbnail(context, it) })
+                        }
+                    }
+                }
+            }.onFailure { android.util.Log.w("Kitbridge", "Contact sync failed: ${it.javaClass.simpleName}") }
+            index = rows.mapValues { it.value.name }
+            photos = rows.mapNotNull { (number, contact) -> contact.photo?.let { number to it } }.toMap()
+            if (!Link.connected) return@execute
+            val entries = rows.map { (number, contact) -> JSONObject().put("number", number).put("name", contact.name)
+                .put("dial", contact.dial.ifBlank { number }).apply { contact.photo?.let { put("photo", it) } } }
+            if (entries.isEmpty()) {
+                Link.send(JSONObject().put("t", "contacts").put("reset", true).put("done", true).put("items", org.json.JSONArray()))
+            } else {
+                entries.chunked(100).forEachIndexed { i, batch ->
+                    Link.send(JSONObject().put("t", "contacts").put("reset", i == 0).put("done", i == (entries.size - 1) / 100)
+                        .put("items", org.json.JSONArray(batch)))
+                }
+            }
+            android.util.Log.i("Kitbridge", "Synced ${rows.size} contact numbers")
+        }
+    }
+
+    private fun contactThumbnail(context: Context, uriString: String): String? = runCatching {
+        val uri = Uri.parse(uriString)
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+        val sample = Integer.highestOneBit(maxOf(1, maxOf(bounds.outWidth, bounds.outHeight) / 144)).coerceAtLeast(1)
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        val source = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return@runCatching null
+        val side = minOf(source.width, source.height)
+        val square = Bitmap.createBitmap(source, (source.width - side) / 2, (source.height - side) / 2, side, side)
+        val thumb = Bitmap.createScaledBitmap(square, 112, 112, true)
+        val bytes = ByteArrayOutputStream().use { out -> thumb.compress(Bitmap.CompressFormat.JPEG, 68, out); out.toByteArray() }
+        if (square !== source) square.recycle()
+        if (thumb !== square) thumb.recycle()
+        source.recycle()
+        android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+    }.getOrNull()
+
+    fun nameForNumber(number: String): String? {
+        val digits = number.filter(Char::isDigit)
+        if (digits.isEmpty()) return null
+        return index[digits] ?: index.entries.firstOrNull { (candidate, _) ->
+            minOf(candidate.length, digits.length) >= 7 && (candidate.endsWith(digits) || digits.endsWith(candidate))
+        }?.value
+    }
+
+    fun photoForNumber(number: String): String? {
+        val digits = number.filter(Char::isDigit)
+        if (digits.isEmpty()) return null
+        return photos[digits] ?: photos.entries.firstOrNull { (candidate, _) ->
+            minOf(candidate.length, digits.length) >= 7 && (candidate.endsWith(digits) || digits.endsWith(candidate))
+        }?.value
+    }
+
+    fun findNumber(vararg fields: String): String? {
+        val pattern = Regex("(?<![0-9])\\+?[0-9][0-9 .()\\-]{5,}[0-9](?![0-9])")
+        for (field in fields) for (match in pattern.findAll(field)) {
+            val value = match.value.trim()
+            if (value.filter(Char::isDigit).length in 7..15) return value
+        }
+        return null
+    }
+}
+
 /** The phone's own call buttons, kept per call notification, pressed when you click them on the Mac. */
 object Calls {
     private val simCalls = HashSet<String>() // the phone's own SIM calls: only these may use TelecomManager
@@ -922,4 +1389,117 @@ object History {
         Link.prefs.edit().putString("h_$kind", keep.toString()).apply()
     }
     @Synchronized fun clear(kind: String) = Link.prefs.edit().remove("h_$kind").apply()
+}
+
+/** Mirrors only the phone's 50 most recent call-log entries to the paired Mac. */
+object PhoneCallLog {
+    private var observer: ContentObserver? = null
+    private val main = Handler(Looper.getMainLooper())
+    private var pendingSync: Runnable? = null
+    private var lastPayload = ""
+
+    @Synchronized fun start(context: Context) {
+        val app = context.applicationContext
+        if (app.checkSelfPermission(Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) return
+        if (observer == null) {
+            observer = object : ContentObserver(main) {
+                override fun onChange(selfChange: Boolean) = syncSoon()
+            }
+            runCatching { app.contentResolver.registerContentObserver(CallLog.Calls.CONTENT_URI, true, observer!!) }
+                .onFailure { observer = null; android.util.Log.w("Kitbridge", "Call-log observer failed: ${it.javaClass.simpleName}") }
+        }
+        syncNow()
+    }
+
+    @Synchronized fun stop(context: Context) {
+        observer?.let { runCatching { context.contentResolver.unregisterContentObserver(it) } }
+        observer = null
+        pendingSync?.let(main::removeCallbacks)
+        pendingSync = null
+    }
+
+    fun syncSoon() {
+        synchronized(this) {
+            pendingSync?.let(main::removeCallbacks)
+            pendingSync = Runnable { syncNow() }.also { main.postDelayed(it, 700) }
+        }
+    }
+
+    @Synchronized fun syncNow() {
+        val context = Link.ctx
+        if (context.checkSelfPermission(Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) return
+        if (!Link.on("calls")) return
+        val entries = org.json.JSONArray()
+        val projection = arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.CACHED_NAME, CallLog.Calls.TYPE, CallLog.Calls.DATE)
+        val order = "${CallLog.Calls.DATE} DESC"
+        runCatching {
+            context.contentResolver.query(CallLog.Calls.CONTENT_URI, projection, null, null, order)?.use { cursor ->
+                val numberColumn = cursor.getColumnIndexOrThrow(CallLog.Calls.NUMBER)
+                val nameColumn = cursor.getColumnIndexOrThrow(CallLog.Calls.CACHED_NAME)
+                val typeColumn = cursor.getColumnIndexOrThrow(CallLog.Calls.TYPE)
+                val dateColumn = cursor.getColumnIndexOrThrow(CallLog.Calls.DATE)
+                while (cursor.moveToNext() && entries.length() < 50) {
+                    val number = cursor.getString(numberColumn).orEmpty()
+                    val name = cursor.getString(nameColumn).orEmpty().ifBlank { number.ifBlank { "Unknown caller" } }
+                    val direction = when (cursor.getInt(typeColumn)) {
+                        CallLog.Calls.OUTGOING_TYPE -> "outgoing"
+                        CallLog.Calls.MISSED_TYPE, CallLog.Calls.REJECTED_TYPE, CallLog.Calls.BLOCKED_TYPE -> "missed"
+                        else -> "incoming"
+                    }
+                    entries.put(JSONObject().put("t", cursor.getLong(dateColumn)).put("number", number)
+                        .put("name", name).put("direction", direction).put("app", "Phone"))
+                }
+            }
+        }.onFailure { android.util.Log.w("Kitbridge", "Phone call-log read failed: ${it.javaClass.simpleName}") }
+        val payload = entries.toString()
+        if (payload == lastPayload) return
+        lastPayload = payload
+        Link.send(JSONObject().put("t", "history").put("kind", "calls").put("source", "phone").put("items", entries))
+    }
+}
+
+/** High-priority unlock alert with confirmation and one-tap remote lock actions. */
+object MacUnlockAlert {
+    private const val CHANNEL = "mac-security"
+    private const val ALERT_ID = 4141
+
+    fun show(context: Context, at: Long) {
+        val nm = context.getSystemService(android.app.NotificationManager::class.java)
+        nm.createNotificationChannel(android.app.NotificationChannel(CHANNEL, "Mac security", android.app.NotificationManager.IMPORTANCE_HIGH))
+        fun action(code: String, title: String, requestCode: Int): Notification.Action {
+            val intent = Intent(context, SecurityActionReceiver::class.java).setAction(code)
+            val pending = android.app.PendingIntent.getBroadcast(context, requestCode, intent,
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE)
+            return Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(context, android.R.drawable.ic_lock_lock), title, pending).build()
+        }
+        val whenText = java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT).format(Date(at * 1000))
+        val notification = Notification.Builder(context, CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setContentTitle("${Link.macName.ifEmpty { "Your Mac" }} was unlocked")
+            .setContentText("$whenText · Kitbridge · Wi-Fi")
+            .setCategory(Notification.CATEGORY_EVENT)
+            .setAutoCancel(true)
+            .addAction(action(SecurityActionReceiver.CONFIRM, "It was me", 4142))
+            .addAction(action(SecurityActionReceiver.LOCK, "Wasn't me, lock", 4143))
+            .build()
+        nm.notify(ALERT_ID, notification)
+    }
+}
+
+class SecurityActionReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        Link.ctx = context.applicationContext
+        val action = when (intent.action) {
+            CONFIRM -> "mac.unlockConfirm"
+            LOCK -> "mac.lockRequest"
+            else -> return
+        }
+        Link.queueMacSecurityAction(action)
+        context.getSystemService(android.app.NotificationManager::class.java).cancel(4141)
+    }
+
+    companion object {
+        const val CONFIRM = "com.harshkit.phonebridge.SECURITY_CONFIRM"
+        const val LOCK = "com.harshkit.phonebridge.SECURITY_LOCK"
+    }
 }

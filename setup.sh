@@ -5,12 +5,23 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 P=com.harshkit.phonebridge
-KEY="$HOME/Library/Application Support/Kitbridge/key.hex"
-[ -f "$KEY" ] || KEY="$HOME/Library/Application Support/PhoneBridge/key.hex" # before the rename
+KEY_SERVICE=dev.harshkit.kitbridge.pairing
+read_key() { # same order as the app: a key.hex not yet moved to the Keychain, the Keychain, then the pre-rename file
+  local data="$HOME/Library/Application Support"
+  [ -f "$data/Kitbridge/key.hex" ] && { cat "$data/Kitbridge/key.hex"; return; }
+  local found=0
+  security find-generic-password -s "$KEY_SERVICE" -a shared-key -w 2>/dev/null || found=$?
+  [ $found = 0 ] && return
+  [ $found = 44 ] || return 1 # 44 = no such item yet; anything else means macOS refused, so don't ask again
+  [ -f "$data/PhoneBridge/key.hex" ] && cat "$data/PhoneBridge/key.hex"
+  return 0
+}
+echo "If macOS asks to let \"security\" use the Kitbridge pairing key, enter your Mac password and choose Allow."
+KEY=""
+for _ in 1 2 3 4 5 6 7 8 9 10; do KEY=$(read_key) || { echo "macOS didn't allow reading the pairing key. Run setup.sh again and choose Allow."; exit 1; }; [ -n "$KEY" ] && break; sleep 0.5; done
 ask() { read -r -p "$1" REPLY </dev/tty; echo "$REPLY"; }
 
-for _ in 1 2 3 4 5 6 7 8 9 10; do [ -f "$KEY" ] && break; sleep 0.5; done
-[ -f "$KEY" ] || { echo "Start Kitbridge on the Mac first (it creates the pairing key)."; exit 1; }
+[ -n "$KEY" ] || { echo "Start Kitbridge on the Mac first (it creates the pairing key)."; exit 1; }
 command -v adb >/dev/null || { echo "Needs adb: brew install --cask android-platform-tools"; exit 1; }
 
 # Find the phone; if none, pair over Wi-Fi.
@@ -49,11 +60,18 @@ ok adb shell pm grant "$P" android.permission.POST_NOTIFICATIONS            # "T
 ok adb shell pm grant "$P" android.permission.CALL_PHONE                    # call a number from the Mac
 ok adb shell pm grant "$P" android.permission.ANSWER_PHONE_CALLS            # answer / decline / end calls from the Mac
 ok adb shell pm grant "$P" android.permission.READ_PHONE_STATE              # is a call ringing?
+ok adb shell pm grant "$P" android.permission.READ_CONTACTS                 # sync contact names to the Mac call panel
+ok adb shell pm grant "$P" android.permission.READ_CALL_LOG                 # caller's number (so the name) on incoming calls
 ok adb shell appops set "$P" RECEIVE_SENSITIVE_NOTIFICATIONS allow          # Android 15+: unredacted OTPs
 ok adb shell appops set "$P" RUN_ANY_IN_BACKGROUND allow
 ok adb shell dumpsys deviceidle whitelist +"$P"                             # no battery-saver disconnects
 MAC_IP=$(ipconfig getifaddr en0 || ipconfig getifaddr en1 || true)
-adb shell am start -n "$P/.PairActivity" --es key "$(cat "$KEY")" --es host "$MAC_IP" >/dev/null
+adb shell am start -n "$P/.PairActivity" --es key "$KEY" --es host "$MAC_IP" >/dev/null
+if adb reverse tcp:47812 tcp:47811 >/dev/null 2>&1; then
+  echo "USB fallback ready (ADB reverse tcp:47812 → Mac tcp:47811)."
+else
+  echo "USB fallback unavailable for this ADB connection; Wi-Fi remains available."
+fi
 echo "Paired."
 echo "If the phone shows \"Turn on copy to Mac\", tap it and choose Allow."
-echo "Done. You can switch Wireless debugging off now (some banking apps refuse to open while it's on)."
+echo "Done. Wireless debugging can be turned off for normal syncing, but keep it on for Mac call audio over Wi-Fi."

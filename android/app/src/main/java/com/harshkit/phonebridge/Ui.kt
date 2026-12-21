@@ -12,8 +12,11 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.RadialGradient
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
 import android.os.Bundle
 import android.os.Handler
@@ -25,9 +28,11 @@ import android.text.Spanned
 import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -38,82 +43,90 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-// Dark iOS palette: true-black canvas, raised grey cards, system accent colours.
-private const val BG = 0xFF000000.toInt()
-private const val CARD = 0xFF1C1C1E.toInt()
-private const val SEP = 0xFF38383A.toInt()
-private const val GREY = 0xFF8E8E93.toInt()
+// Midnight surfaces and signal colours.
+private const val BG = 0xFF090E1C.toInt()
+private const val CARD = 0xFF151D31.toInt()
+private const val SEP = 0xFF303B53.toInt()
+private const val GREY = 0xFFA7B5D1.toInt()
 private const val PINK = 0xFFFF375F.toInt()
-private const val GREEN = 0xFF30D158.toInt()
+private const val GREEN = 0xFF53EAC9.toInt()
 private const val CYAN = 0xFF64D2FF.toInt()
-private const val IOS_GREEN = 0xFF30D158.toInt()
+private const val IOS_GREEN = 0xFF53EAC9.toInt()
 private const val ORANGE = 0xFFFF9F0A.toInt()
 private const val BLUE = 0xFF0A84FF.toInt()
 private const val PURPLE = 0xFFBF5AF2.toInt()
 private val BOLD = Typeface.create("sans-serif", Typeface.BOLD)
 private val HEAVY = Typeface.create(Typeface.create("sans-serif", Typeface.NORMAL), 800, false)
 
-/**
- * The hero: phone and Mac joined by the Harshkit bridge from the app icon. While connected the bar
- * glows and a soft light travels phone → Mac; when not, it sits grey and still.
- */
+/** A travelling signal between the paired devices. */
 class BridgeView(c: Context) : View(c) {
     var connected = false
-        set(v) { if (field != v) { field = v; if (v) pulse.start() else pulse.cancel(); invalidate() } }
+        set(v) {
+            if (field != v) {
+                field = v
+                syncMotion()
+                invalidate()
+            }
+        }
     private var t = 0f
+    private var visible = false
     private val pulse = ValueAnimator.ofFloat(0f, 1f).apply {
-        duration = 1800; repeatCount = ValueAnimator.INFINITE
-        interpolator = android.view.animation.AccelerateDecelerateInterpolator()
+        duration = 3400
+        repeatCount = ValueAnimator.INFINITE
+        interpolator = android.view.animation.LinearInterpolator()
         addUpdateListener { t = it.animatedValue as Float; invalidate() }
     }
-    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val d = resources.displayMetrics.density
-
-    override fun onDetachedFromWindow() { super.onDetachedFromWindow(); pulse.cancel() }
-
+    private fun syncMotion() {
+        if (visible && connected && ValueAnimator.areAnimatorsEnabled()) {
+            if (!pulse.isStarted) pulse.start()
+        } else pulse.cancel()
+    }
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        visible = isVisible
+        syncMotion()
+    }
+    override fun onDetachedFromWindow() {
+        visible = false
+        pulse.cancel()
+        super.onDetachedFromWindow()
+    }
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
+    private val path = android.graphics.Path()
+    private var ink: android.graphics.Shader? = null
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        ink = android.graphics.LinearGradient(w*.16f,0f,w*.84f,0f,
+            intArrayOf(GREEN, CYAN, 0xFFA38AFF.toInt()),null,android.graphics.Shader.TileMode.CLAMP)
+    }
     override fun onDraw(cv: Canvas) {
-        val h = height.toFloat(); val w = width.toFloat(); val cy = h / 2
-        val metal = android.graphics.LinearGradient(0f, 0f, 0f, h, Color.WHITE, 0xFF9E9EA3.toInt(), android.graphics.Shader.TileMode.CLAMP)
-        // phone
-        val pw = h * 0.52f; val ph = h * 0.92f; val px = w * 0.16f
-        val phone = RectF(px, cy - ph / 2, px + pw, cy + ph / 2)
-        // Mac display + stand
-        val mw = h * 1.05f; val mh = h * 0.68f; val mx = w * 0.84f - mw
-        val screen = RectF(mx, cy - mh / 2 - h * 0.08f, mx + mw, cy + mh / 2 - h * 0.08f)
-        // bridge
-        val bar = RectF(phone.right - pw * 0.25f, cy - h * 0.085f, screen.left + mw * 0.12f, cy + h * 0.085f)
-
-        if (connected) { // glow under the bar
-            p.shader = null; p.color = 0xFF5E5CE6.toInt(); p.alpha = 90
-            p.maskFilter = android.graphics.BlurMaskFilter(h * 0.16f, android.graphics.BlurMaskFilter.Blur.NORMAL)
-            cv.drawRoundRect(bar, bar.height(), bar.height(), p)
-            p.maskFilter = null; p.alpha = 255
-        }
-        p.shader = metal
-        cv.drawRoundRect(phone, pw * 0.22f, pw * 0.22f, p)
-        cv.drawRoundRect(screen, h * 0.1f, h * 0.1f, p)
-        val stand = android.graphics.Path().apply {
-            moveTo(screen.centerX() - h * 0.07f, screen.bottom); lineTo(screen.centerX() + h * 0.07f, screen.bottom)
-            lineTo(screen.centerX() + h * 0.1f, screen.bottom + h * 0.17f); lineTo(screen.centerX() - h * 0.1f, screen.bottom + h * 0.17f); close()
-        }
-        cv.drawPath(stand, p)
-        cv.drawRoundRect(RectF(screen.centerX() - h * 0.2f, screen.bottom + h * 0.15f, screen.centerX() + h * 0.2f, screen.bottom + h * 0.21f), h, h, p)
-        p.shader = null; p.color = 0xFF111114.toInt()
-        val bz = pw * 0.09f
-        cv.drawRoundRect(RectF(phone.left + bz, phone.top + bz, phone.right - bz, phone.bottom - bz), pw * 0.15f, pw * 0.15f, p)
-        cv.drawRoundRect(RectF(screen.left + bz, screen.top + bz, screen.right - bz, screen.bottom - bz), h * 0.06f, h * 0.06f, p)
-
-        p.shader = if (connected) android.graphics.LinearGradient(bar.left, 0f, bar.right, 0f,
-            intArrayOf(0xFF2997FF.toInt(), 0xFF5E5CE6.toInt(), 0xFFBF5AF2.toInt()), null, android.graphics.Shader.TileMode.CLAMP) else null
-        p.color = 0xFF3A3A3C.toInt()
-        cv.drawRoundRect(bar, bar.height(), bar.height(), p)
-        if (connected) { // travelling light, clipped to the bar
-            val x = bar.left + (bar.width() + bar.height() * 2) * t - bar.height()
-            p.shader = android.graphics.RadialGradient(x, cy, bar.height() * 1.4f, 0xCCFFFFFF.toInt(), 0x00FFFFFF, android.graphics.Shader.TileMode.CLAMP)
-            cv.save(); cv.clipPath(android.graphics.Path().apply { addRoundRect(bar, bar.height(), bar.height(), android.graphics.Path.Direction.CW) })
-            cv.drawCircle(x, cy, bar.height() * 1.4f, p); cv.restore()
+        val u = minOf(width / 300f, height / 108f)
+        cv.translate((width-300*u)/2, (height-108*u)/2)
+        cv.scale(u,u)
+        p.style = Paint.Style.STROKE
+        p.shader = if (connected) ink else null
+        p.color = GREY
+        val phase = if (connected) t*6.283185f else 0f
+        for (i in -9..9) {
+            path.rewind()
+            path.moveTo(58f,54f)
+            val lift = if (connected) 36f*kotlin.math.sin(phase+i*.17f) else 0f
+            path.cubicTo(104f,54f+i*4+lift,157f,54f-i*7-lift,222f,54f)
+            p.alpha = if (connected) 215-15*kotlin.math.abs(i) else 60
+            p.strokeWidth = if (i==0) 2f else 1f
+            cv.drawPath(path,p)
         }
         p.shader = null
+        p.color = 0xFFE3EFFF.toInt()
+        p.strokeWidth = 3f
+        cv.drawRoundRect(14f,15f,58f,93f,10f,10f,p)
+        cv.drawLine(30f,85f,42f,85f,p)
+        cv.drawRoundRect(222f,25f,288f,75f,7f,7f,p)
+        cv.drawLine(215f,82f,295f,82f,p)
+        p.style = Paint.Style.FILL
+        p.color = if (connected) GREEN else GREY
+        cv.drawCircle(36f,53f,5f,p)
+        p.color = if (connected) 0xFFBAA6FF.toInt() else GREY
+        cv.drawCircle(255f,50f,5f,p)
     }
 }
 
@@ -127,9 +140,13 @@ class PairActivity : Activity() {
         Link.ctx = applicationContext
         val key = intent.getStringExtra("key")
         if (key != null && key.matches(Regex("[0-9a-f]{64}"))) {
-            Link.prefs.edit().putString("key", key).putString("host", intent.getStringExtra("host")).putInt("port", 47811).apply()
-            Link.reconnect()
-            Toast.makeText(this, "Paired with Mac", Toast.LENGTH_SHORT).show()
+            if (Link.storePairingKey(key)) {
+                Link.prefs.edit().putString("host", intent.getStringExtra("host")).putInt("port", 47811).apply()
+                Link.reconnect()
+                Toast.makeText(this, "Paired with Mac", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Secure pairing storage is unavailable. Update Android and try again.", Toast.LENGTH_LONG).show()
+            }
         }
         startActivity(Intent(this, MainActivity::class.java))
         finish()
@@ -160,13 +177,24 @@ abstract class KitActivity : Activity() {
     }
 
     protected fun card() = LinearLayout(this).apply {
-        background = GradientDrawable().apply { cornerRadius = dp(20).toFloat(); setColor(CARD) }
+        background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(0x443E718A, 0x66131E38, 0x443B315A)).apply {
+            cornerRadius = dp(24).toFloat()
+            setStroke(dp(1), 0x55C8EEFF)
+        }
         setPadding(dp(18), dp(18), dp(18), dp(18))
+        elevation = dp(3).toFloat()
     }
 
     protected fun tile(parent: LinearLayout, label: String, color: Int, endMargin: Int, onClick: () -> Unit = {}): TextView {
-        val t = card().apply { orientation = LinearLayout.VERTICAL; setOnClickListener { onClick() } }
-        t.addView(text(label, 15f, color, BOLD), lp(bottom = 8))
+        val t = card().apply { orientation = LinearLayout.VERTICAL; isClickable = true; isFocusable = true; setOnClickListener { onClick() } }
+        t.setPadding(dp(12),dp(15),dp(10),dp(15))
+        t.background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(
+            (color and 0x00FFFFFF) or 0x29000000, CARD)).apply {
+            cornerRadius = dp(19).toFloat()
+            setStroke(dp(1), (color and 0x00FFFFFF) or 0x35000000)
+        }
+        animatePress(t)
+        t.addView(text(label, 13f, color, BOLD), lp(bottom = 8))
         val v = text("—", 28f, Color.WHITE, HEAVY).apply { maxLines = 1 }
         t.addView(v)
         parent.addView(t, LinearLayout.LayoutParams(0, -1, 1f).apply { marginEnd = dp(endMargin) })
@@ -185,6 +213,7 @@ abstract class KitActivity : Activity() {
         wrap.addView(r)
         if (!last) wrap.addView(View(this).apply { setBackgroundColor(SEP) },
             LinearLayout.LayoutParams(-1, maxOf(1, dp(0.5))).apply { marginStart = dp(60) })
+        animatePress(wrap)
         return wrap
     }
 
@@ -203,8 +232,78 @@ abstract class KitActivity : Activity() {
         setOnCheckedChangeListener { v, b -> v.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK); changed(b) }
     }
 
+    /** A restrained gradient action with Android ripple + a small press response. */
+    protected fun actionButton(label: String, accent: Int = BLUE, onClick: () -> Unit) =
+        Button(this).apply {
+            text = label
+            isAllCaps = false
+            typeface = BOLD
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            minHeight = dp(50)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            background = RippleDrawable(
+                ColorStateList.valueOf(0x44FFFFFF),
+                GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf((accent and 0x00FFFFFF) or 0x88000000.toInt(), 0x88334058.toInt())).apply {
+                    cornerRadius = dp(15).toFloat()
+                    setStroke(dp(1), 0x55FFFFFF)
+                },
+                null
+            )
+            setOnClickListener { onClick() }
+            animatePress(this)
+        }
+
+    protected fun animatePress(view: View) {
+        view.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> v.animate().scaleX(0.975f).scaleY(0.975f).setDuration(90).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(170)
+                        .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+            }
+            false
+        }
+    }
+
+    private fun shade(color: Int, amount: Float): Int {
+        val a = Color.alpha(color)
+        return Color.argb(a, (Color.red(color) * amount).toInt(), (Color.green(color) * amount).toInt(), (Color.blue(color) * amount).toInt())
+    }
+
+    protected fun animateEntrance(view: View) {
+        view.alpha = 0f
+        view.translationY = dp(8).toFloat()
+        view.animate().alpha(1f).translationY(0f).setDuration(240)
+            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+    }
+
     protected fun lp(top: Int = 0, bottom: Int = 0) =
         LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(top); bottomMargin = dp(bottom) }
+}
+
+private class GlassAmbientView(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var phase = 0f
+    private val animator = ValueAnimator.ofFloat(0f, 1f).apply {
+        duration = 9000L; repeatCount = ValueAnimator.INFINITE
+        addUpdateListener { phase = it.animatedFraction; invalidate() }
+    }
+    override fun onAttachedToWindow() { super.onAttachedToWindow(); if (ValueAnimator.areAnimatorsEnabled()) animator.start() }
+    override fun onDetachedFromWindow() { animator.cancel(); super.onDetachedFromWindow() }
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat(); val h = height.toFloat()
+        val x1 = w * (0.18f + 0.18f * kotlin.math.sin(phase * Math.PI * 2).toFloat())
+        val y1 = h * 0.16f
+        paint.shader = RadialGradient(x1, y1, w * .72f, intArrayOf(0x6634DCCB, 0x221C9ACC, 0x00000000), null, Shader.TileMode.CLAMP)
+        canvas.drawRect(0f, 0f, w, h, paint)
+        val x2 = w * (0.82f - 0.16f * kotlin.math.sin(phase * Math.PI * 2).toFloat())
+        val y2 = h * 0.78f
+        paint.shader = RadialGradient(x2, y2, w * .62f, intArrayOf(0x552E65FF, 0x221F2C82, 0x00000000), null, Shader.TileMode.CLAMP)
+        canvas.drawRect(0f, 0f, w, h, paint)
+        paint.shader = null
+    }
 }
 
 class MainActivity : KitActivity() {
@@ -216,28 +315,37 @@ class MainActivity : KitActivity() {
     private lateinit var pill: TextView
     private lateinit var stats: List<TextView>
     private lateinit var perms: LinearLayout
+    private lateinit var macSecurity: TextView
+    private lateinit var macSecurityAction: Button
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         Link.ctx = applicationContext
         // A force-stop (reinstall, setup.sh) unbinds the listener; ask Android to bind it again.
         NotificationListenerService.requestRebind(ComponentName(this, BridgeService::class.java))
-        window.statusBarColor = BG
-        window.navigationBarColor = BG
-
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(28), dp(16), dp(40)) }
 
         // Header: date eyebrow, large title, live status pill.
         col.addView(text(SimpleDateFormat("EEEE, d MMM", Locale.getDefault()).format(Date()).uppercase(), 13f, GREY, BOLD))
         val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        head.addView(text("Kitbridge", 34f, Color.WHITE, HEAVY), LinearLayout.LayoutParams(0, -2, 1f))
+        head.addView(ImageView(this).apply { setImageResource(R.mipmap.ic_launcher) },
+            LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(9) })
+        head.addView(text("Kitbridge", 27f, Color.WHITE, HEAVY), LinearLayout.LayoutParams(0, -2, 1f))
         pill = text("", 13f, Color.WHITE, BOLD).apply { setPadding(dp(12), dp(6), dp(12), dp(6)) }
         head.addView(pill)
         col.addView(head, lp(top = 2, bottom = 14))
 
         // Hero: the bridge itself, who it's linked to, and how fast.
-        val hero = card().apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(dp(18), dp(22), dp(18), dp(20)) }
+        val hero = card().apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(0xFF133645.toInt(), 0xFF251E49.toInt())).apply {
+                cornerRadius = dp(22).toFloat()
+                setStroke(dp(1), 0xFF38526B.toInt())
+            }
+            setPadding(dp(18), dp(22), dp(18), dp(20))
+            elevation = dp(7).toFloat()
+        }
         bridge = BridgeView(this)
-        hero.addView(bridge, LinearLayout.LayoutParams(-1, dp(118)))
+        hero.addView(bridge, LinearLayout.LayoutParams(-1, dp(102)))
         heroTitle = text("", 20f, Color.WHITE, BOLD).apply { gravity = Gravity.CENTER }
         hero.addView(heroTitle, lp(top = 16))
         heroSub = text("", 15f, GREY).apply { gravity = Gravity.CENTER }
@@ -259,6 +367,30 @@ class MainActivity : KitActivity() {
         }
         col.addView(tiles, lp(bottom = 26))
 
+        col.addView(text("Camera & Mic", 22f, Color.WHITE, BOLD), lp(bottom = 8))
+        val media = card().apply { orientation = LinearLayout.VERTICAL }
+        media.addView(text("Phone camera and microphone", 17f, Color.WHITE, BOLD))
+        media.addView(text("Stream video and audio to your paired Mac.", 14f, GREY).apply {
+            setLineSpacing(0f, 1.2f); setPadding(0, dp(7), 0, dp(12))
+        })
+        media.addView(actionButton("Open Camera & Mic", 0xFF5747C9.toInt()) {
+            startActivity(Intent(this@MainActivity, PhoneCameraActivity::class.java))
+        })
+        col.addView(media, lp(bottom = 26))
+
+        // Security actions for the paired Mac. No Mac password is stored on or sent by the phone.
+        col.addView(text("Security", 22f, Color.WHITE, BOLD), lp(bottom = 8))
+        val security = card().apply { orientation = LinearLayout.VERTICAL }
+        security.addView(text(Link.macName.ifEmpty { "Your Mac" }, 19f, Color.WHITE, BOLD))
+        macSecurity = text("Waiting for Mac status", 15f, GREY).apply { setPadding(0, dp(8), 0, dp(12)) }
+        security.addView(macSecurity)
+        macSecurityAction = actionButton("Lock Mac", 0xFFE83F62.toInt()) {
+            Link.queueMacSecurityAction("mac.lockRequest")
+            macSecurity.text = "Requesting a secure lock…"
+        }
+        security.addView(macSecurityAction, lp())
+        col.addView(security, lp(bottom = 26))
+
         // Settings, grouped iOS-style.
         col.addView(text("Sync", 22f, Color.WHITE, BOLD), lp(bottom = 8))
         val group = card().apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, 0) }
@@ -267,15 +399,24 @@ class MainActivity : KitActivity() {
             Triple("calls", "Calls", PINK to android.R.drawable.ic_menu_call),
             Triple("msgs", "Messages & SMS", 0xFF34C759.toInt() to android.R.drawable.sym_action_chat),
             Triple("apps", "App notifications", ORANGE to android.R.drawable.ic_popup_reminder),
+            Triple("contacts_sync", "Sync contacts to Mac", 0xFF5E5CE6.toInt() to android.R.drawable.ic_menu_myplaces),
             Triple("clip_out", "Send my copies to Mac", BLUE to android.R.drawable.stat_sys_upload),
             Triple("clip_in", "Receive Mac copies", PURPLE to android.R.drawable.stat_sys_download),
         )
         rows.forEachIndexed { i, (k, label, icon) ->
             group.addView(row(label, icon.first, icon.second, last = i == rows.lastIndex) { r ->
                 r.addView(iosSwitch(Link.prefs.getBoolean(k, true)) { v ->
-                    Link.prefs.edit().putBoolean(k, v).apply()
-                    if (k == "master") Link.reconnect()
-                    refresh()
+                    if (k == "contacts_sync" && v && checkSelfPermission(Manifest.permission.READ_CONTACTS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        Link.prefs.edit().putBoolean(k, true).apply()
+                        requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), 3)
+                    } else {
+                        Link.prefs.edit().putBoolean(k, v).apply()
+                        if (k == "master") Link.reconnect()
+                        if (k == "contacts_sync") {
+                            if (v) PhoneContacts.start(this) else PhoneContacts.stop(this)
+                        }
+                        refresh()
+                    }
                 })
             })
         }
@@ -295,19 +436,33 @@ class MainActivity : KitActivity() {
 
         // Android 15+ draws edge-to-edge: keep content clear of the status and gesture bars.
         // Scroll area stops at the status bar, so content never slides under the clock.
-        setContentView(ScrollView(this).apply {
-            setBackgroundColor(BG); isVerticalScrollBarEnabled = false; clipToPadding = true; addView(col)
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.TRANSPARENT); isVerticalScrollBarEnabled = false; clipToPadding = true; addView(col)
             setOnApplyWindowInsetsListener { v, ins ->
                 val bars = ins.getInsets(android.view.WindowInsets.Type.systemBars())
                 v.setPadding(0, bars.top, 0, 0)
                 col.setPadding(dp(16), dp(16), dp(16), bars.bottom + dp(32)); ins
             }
+        }
+        setContentView(FrameLayout(this).apply {
+            setBackgroundColor(BG)
+            addView(GlassAmbientView(this@MainActivity), FrameLayout.LayoutParams(-1, -1))
+            addView(scroll, FrameLayout.LayoutParams(-1, -1))
         })
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            for (i in 0 until minOf(9,col.childCount)) {
+                val child = col.getChildAt(i)
+                child.alpha = 0f
+                child.translationY = dp(18).toFloat()
+                child.animate().alpha(1f).translationY(0f).setStartDelay(i*32L)
+                    .setDuration(380).setInterpolator(android.view.animation.DecelerateInterpolator(2f)).start()
+            }
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        BlindNotice.hide(this)
+        BlindNotice.sync(this)
         ClipWatch.restartIfBlind() // on screen now, so Android can ask "Allow log access?"
         buildPerms()
         tick.post(object : Runnable {
@@ -330,6 +485,14 @@ class MainActivity : KitActivity() {
         pill.text = label
         pill.background = GradientDrawable().apply { cornerRadius = dp(20).toFloat(); setColor(color and 0x00FFFFFF or 0x33000000) }
         pill.setTextColor(color)
+
+        macSecurity.text = when (Link.prefs.getString("macLockState", "unknown")) {
+            "locked" -> "Mac is locked"
+            "unlocked" -> "Mac is unlocked"
+            else -> "Waiting for the Mac's first lock status"
+        }
+        Link.prefs.getString("macLockResult", "")?.takeIf { it.isNotBlank() }?.let { macSecurity.text = it }
+        macSecurityAction.isEnabled = Link.connected
 
         listOf("calls", "msgs", "clip").forEachIndexed { i, k ->
             val enabled = if (k == "clip") Link.on("clip_out") || Link.on("clip_in") else Link.on(k)
@@ -373,23 +536,52 @@ class MainActivity : KitActivity() {
         val sms = SmsReceiver.granted(this)
         val dialer = checkSelfPermission(Manifest.permission.CALL_PHONE) == android.content.pm.PackageManager.PERMISSION_GRANTED &&
             checkSelfPermission(Manifest.permission.ANSWER_PHONE_CALLS) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        if (listener && sms && dialer) return
-        perms.addView(text("Setup", 22f, Color.WHITE, BOLD), lp(bottom = 8))
+        val contacts = checkSelfPermission(Manifest.permission.READ_CONTACTS) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val callLog = checkSelfPermission(Manifest.permission.READ_CALL_LOG) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        val needsSetup = !(listener && sms && dialer && callLog && (contacts || !Link.prefs.getBoolean("contacts_sync", true)))
+        if (needsSetup) perms.addView(text("Setup", 22f, Color.WHITE, BOLD), lp(bottom = 8))
         val g = card().apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, 0) }
         val items = listOfNotNull(
             if (!listener) Triple("Notification access", ORANGE, { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }) else null,
             if (!sms) Triple("Full SMS text for OTPs", 0xFF34C759.toInt(), { requestPermissions(arrayOf(Manifest.permission.RECEIVE_SMS), 1) }) else null,
             if (!dialer) Triple("Calls on your Mac (answer, end, dial)", 0xFF34C759.toInt(), { requestPermissions(arrayOf(Manifest.permission.CALL_PHONE, Manifest.permission.ANSWER_PHONE_CALLS), 2) }) else null,
+            if (!contacts && Link.prefs.getBoolean("contacts_sync", true)) Triple("Contacts for caller names", 0xFF5E5CE6.toInt(), { requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), 3) }) else null,
+            if (!callLog) Triple("Caller names and recent calls", 0xFF5E5CE6.toInt(), { requestPermissions(arrayOf(Manifest.permission.READ_CALL_LOG), 4) }) else null,
         )
-        items.forEachIndexed { i, (label, c, go) ->
-            g.addView(row(label, c, android.R.drawable.ic_dialog_alert, last = i == items.lastIndex) { r ->
-                r.addView(text("Allow  ›", 17f, BLUE))
-            }.apply { setOnClickListener { go() } })
+        if (needsSetup) {
+            items.forEachIndexed { i, (label, c, go) ->
+                g.addView(row(label, c, android.R.drawable.ic_dialog_alert, last = i == items.lastIndex) { r ->
+                    r.addView(text("Allow  ›", 17f, BLUE))
+                }.apply { setOnClickListener { go() } })
+            }
+            perms.addView(g)
         }
-        perms.addView(g)
+        perms.addView(text("Advanced call controls", 22f, Color.WHITE, BOLD), lp(top = 22, bottom = 8))
+        val advanced = card().apply { orientation = LinearLayout.VERTICAL }
+        advanced.addView(text(if (KitbridgeInCallService.roleHeld(this@MainActivity)) "Kitbridge is your phone app" else "Use the Mac for in-call keypad, hold, and conference controls", 16f, Color.WHITE, BOLD))
+        advanced.addView(text("Android requires you to choose Kitbridge as the default phone app. You can switch back to your previous app in Android Settings at any time. Hold and merge appear only when your carrier supports them.", 13f, GREY).apply {
+            setLineSpacing(0f, 1.2f); setPadding(0, dp(6), 0, dp(12))
+        })
+        advanced.addView(actionButton(if (KitbridgeInCallService.roleHeld(this@MainActivity)) "Advanced call controls enabled" else "Enable advanced call controls", 0xFF5E5CE6.toInt()) {
+                if (!KitbridgeInCallService.requestDialerRole(this@MainActivity)) {
+                    Toast.makeText(this@MainActivity, "Android couldn't open the phone-app selection", Toast.LENGTH_LONG).show()
+                }
+            }.apply { isEnabled = !KitbridgeInCallService.roleHeld(this@MainActivity) })
+        perms.addView(advanced)
     }
 
-    override fun onRequestPermissionsResult(c: Int, p: Array<String>, r: IntArray) = buildPerms()
+    override fun onRequestPermissionsResult(c: Int, p: Array<String>, r: IntArray) {
+        super.onRequestPermissionsResult(c, p, r)
+        if (c == 3) {
+            val granted = r.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED
+            Link.prefs.edit().putBoolean("contacts_sync", granted).apply()
+            if (granted) PhoneContacts.start(this)
+            recreate()
+        } else if (c == 4) {
+            if (r.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED) PhoneCallLog.start(this)
+            recreate()
+        } else buildPerms()
+    }
 
 }
 
@@ -402,7 +594,6 @@ class HistoryActivity : KitActivity() {
         super.onCreate(b)
         Link.ctx = applicationContext
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) // message/OTP text: keep out of recents previews and screenshots
-        window.statusBarColor = BG; window.navigationBarColor = BG
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(12), dp(16), dp(32)) }
         val bar = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         bar.addView(text("‹ Kitbridge", 17f, BLUE).apply { setPadding(0, dp(8), dp(8), dp(8)); setOnClickListener { finish() } },

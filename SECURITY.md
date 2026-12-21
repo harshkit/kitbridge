@@ -6,7 +6,7 @@ Email **support@harshkit.com** with "Kitbridge security" in the subject. Please 
 
 ## Design
 
-**Pairing.** On first launch the Mac app creates a random 256-bit key (`~/Library/Application Support/Kitbridge/key.hex`, readable only by your user). `setup.sh` hands it to the phone once over adb, through an activity protected by `android.permission.DUMP`, a permission the adb shell holds and ordinary apps cannot get. So no other app on the phone can re-pair Kitbridge to its own key.
+**Pairing.** The Mac stores its random 256-bit pairing key in the macOS Keychain. Android wraps its copy using a non-exportable AES key in Android Keystore. `setup.sh` transfers the key once over adb, through an activity protected by `android.permission.DUMP`, a permission the adb shell holds and ordinary apps cannot get. Existing installations import their legacy key on first launch after upgrading; the Mac deletes its legacy mode-0600 file only after a successful Keychain write. If the Keychain can't be written or read back, the Mac keeps the mode-0600 file so the phone stays paired. Android retains the app-private legacy key in memory if Keystore migration fails, and logs that migration failure rather than discarding the pairing.
 
 **Handshake (every connection).**
 
@@ -30,12 +30,15 @@ Only someone holding the pairing key can complete the handshake. The pairing key
 
 **Calls.** Only the paired Mac (over the encrypted link) can ask the phone to answer, decline, end or place a call. The Mac asks you to confirm every number before dialling, including numbers from links, and accepts only plain numbers: anything with `*` or `#` (USSD/MMI codes such as call forwarding) is refused on the Mac, and on the phone such a code is never dialled automatically, only offered in the dialer.
 
+**Call audio.** The Mac makes a new 256-bit key for each audio session and sends it to the phone app over the encrypted link above, never through adb. The helper that adb starts on the phone reads it there, through a provider only the shell user can call. Every audio frame, over Wi-Fi or through adb, is AES-256-GCM with a direction and a counter, so another device on the network can't pose as the phone, listen, or replay audio. The phone can move a call to the Mac's microphone only while the Mac is unlocked.
+
 **Diagnostics.** "Phone Diagnostics" in the Mac menu asks the phone for Kitbridge's own log lines and its permission states, nothing from other apps, and saves them to `~/Library/Logs/Kitbridge-phone.log` on your Mac.
 
 ## What Kitbridge does not protect against
 
-- **Someone with your unlocked Mac or phone.** The pairing key is stored in the Mac user's Application Support folder and in the app's private storage on Android.
+- **Someone with access to your unlocked Mac or phone.** Keychain and Android Keystore protect pairing material at rest, but a person controlling an unlocked device or a compromised OS may still use the running app or its data.
 - **What adb can do.** Setup uses wireless debugging, and anyone you pair with adb can control the phone. Turn Wireless debugging off after setup if you don't use it otherwise.
+- **ADB over TCP (port 5555).** The optional "Set up Wi-Fi fallback using USB" leaves Android's older debugging port open until the phone restarts. Android still asks before trusting a new computer, but that connection isn't encrypted: someone actively intercepting it could control the phone. The Mac connects to it by itself for call audio, only at the address of the phone it is paired and connected with. Use it only on a network you trust; Wireless debugging doesn't have this problem.
 - **READ_LOGS is broad.** Android grants it as "read all device logs". Kitbridge only starts `logcat` filtered to the `ClipboardService` tag and only looks for its own package name, but the permission itself is wider. Turn off "Send my copies to Mac" and revoke it (`adb shell pm revoke com.harshkit.phonebridge android.permission.READ_LOGS`) if you'd rather not grant it.
 - **A determined flood on your Wi-Fi.** Someone on the network who keeps opening connections fast enough can delay your phone from connecting. They still can't read or send anything.
 - **Who's on your Wi-Fi.** People on your network can see that a Kitbridge connection exists, and when and how much data flows, but not the contents.

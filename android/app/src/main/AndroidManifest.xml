@@ -14,11 +14,21 @@
     <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
     <!-- Whether a SIM call is ringing (Samsung's notification alone can't tell). -->
     <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <!-- Send the phone's recent call list to the paired Mac when the user enables call history sync. -->
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <!-- Optional contact sync: Google-synced contacts are available through Android's Contacts provider. -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
     <!-- Granted over adb by setup.sh: lets us see the system's clipboard-denial log line. -->
     <uses-permission android:name="android.permission.READ_LOGS" tools:ignore="ProtectedPermissions" />
     <!-- Lets the invisible clipboard activity start from the background. -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <application
         android:label="Kitbridge"
@@ -28,7 +38,7 @@
         android:dataExtractionRules="@xml/data_extraction_rules">
 
         <activity android:name=".MainActivity" android:exported="true"
-            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+            android:theme="@style/KitbridgeTheme">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -36,10 +46,35 @@
             <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
         </activity>
 
+        <activity android:name=".PhoneCameraActivity" android:exported="false"
+            android:theme="@style/KitbridgeTheme" />
+
+        <activity android:name=".PhoneInCallActivity" android:exported="false"
+            android:showWhenLocked="true" android:turnScreenOn="true"
+            android:theme="@style/KitbridgeTheme" />
+        <activity android:name=".PhoneDialerActivity" android:exported="true"
+            android:theme="@style/KitbridgeTheme">
+            <intent-filter>
+                <action android:name="android.intent.action.DIAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="tel" />
+            </intent-filter>
+        </activity>
+
+        <service android:name=".KitbridgeInCallService" android:exported="true"
+            android:permission="android.permission.BIND_INCALL_SERVICE">
+            <intent-filter><action android:name="android.telecom.InCallService" /></intent-filter>
+            <meta-data android:name="android.telecom.IN_CALL_SERVICE_UI" android:value="true" />
+            <meta-data android:name="android.telecom.IN_CALL_SERVICE_RINGING" android:value="true" />
+        </service>
+
+        <service android:name=".CameraStreamService" android:exported="false"
+            android:foregroundServiceType="camera|microphone" />
+
         <activity
             android:name=".HistoryActivity"
             android:exported="false"
-            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+            android:theme="@style/KitbridgeTheme" />
 
         <activity
             android:name=".PairActivity"
@@ -102,6 +137,21 @@
                 <action android:name="android.provider.Telephony.SMS_RECEIVED" />
             </intent-filter>
         </receiver>
+
+        <receiver
+            android:name=".SecurityActionReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".CallAudioRouteReceiver"
+            android:exported="false" />
+
+        <!-- Only adb's shell user holds DUMP; the provider also checks the caller itself. -->
+        <provider
+            android:name=".AudioKeyProvider"
+            android:authorities="com.harshkit.phonebridge.audiokey"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
 
         <provider
             android:name=".ImageProvider"
