@@ -85,7 +85,10 @@ class KitbridgeInCallService : InCallService() {
             Call.STATE_DISCONNECTED, Call.STATE_DISCONNECTING -> "ended"
             else -> "active"
         }
-        if (state != "ended" && !Link.on("calls")) return
+        if (!Link.on("calls")) { // switched off mid-call: close the Mac's panel, but say nothing about who it was
+            if (state == "ended") Link.send(org.json.JSONObject().put("t", "call").put("id", id).put("state", state))
+            return
+        }
         val capabilities = call.details.callCapabilities
         val can = org.json.JSONArray().apply {
             if (state == "ringing") { put("answer"); put("decline") }

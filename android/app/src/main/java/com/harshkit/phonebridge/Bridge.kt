@@ -644,7 +644,11 @@ class BridgeService : NotificationListenerService() {
         }
         val contactName = PhoneContacts.nameForNumber(number)
         android.util.Log.i("Kitbridge", "Phone call state: $callState; caller number ${if (number.isEmpty()) "unavailable" else "available"}; contact ${if (contactName == null) "unmatched" else "matched"}")
-        if (KitbridgeInCallService.roleHeld(this) || (callState != "ended" && !Link.on("calls"))) return
+        if (KitbridgeInCallService.roleHeld(this)) return
+        if (!Link.on("calls")) { // switched off mid-call: close the Mac's panel, but say nothing about who it was
+            if (callState == "ended") Link.send(JSONObject().put("t", "call").put("id", PHONE_CALL_ID).put("state", callState))
+            return
+        }
         Link.send(JSONObject().put("t", "call").put("id", PHONE_CALL_ID).put("state", callState)
             .put("app", "Phone")
             .put("name", contactName ?: number.ifEmpty { "Unknown caller" })
