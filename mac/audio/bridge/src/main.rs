@@ -13,6 +13,17 @@ fn main() {
     }
 }
 
+fn parse_key(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for (index, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(key)
+}
+
 fn run() -> Result<(), String> {
     let adb = Adb::locate(None).ok_or("Android adb isn't installed or wasn't found.")?;
     if std::env::args().any(|arg| arg == "--setup-wireless") {
@@ -30,6 +41,11 @@ fn run() -> Result<(), String> {
     let wifi_address = std::env::var("KITBRIDGE_PHONE_ADDRESS")
         .ok()
         .filter(|address| !address.trim().is_empty());
+
+    let audio_key = std::env::var("KITBRIDGE_AUDIO_KEY")
+        .ok()
+        .and_then(|hex| parse_key(&hex))
+        .ok_or("The call audio key is missing.")?;
 
     let (events, received) = mpsc::channel();
     let session = Session::start(
@@ -51,6 +67,7 @@ fn run() -> Result<(), String> {
                 .unwrap_or(false),
             initial_route: std::env::var("KITBRIDGE_CALL_ROUTE")
                 .unwrap_or_else(|_| "mac".to_owned()),
+            audio_key,
         },
         move |event| {
             let _ = events.send(event);

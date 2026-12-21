@@ -117,6 +117,9 @@ class KitbridgeInCallService : InCallService() {
             context.getSystemService(RoleManager::class.java)?.isRoleHeld(RoleManager.ROLE_DIALER) == true
         }.getOrDefault(false)
 
+        /** After a reconnect the Mac needs the calls still going. */
+        fun resend() { main.post { instance?.let { service -> service.callsSnapshot().forEach(service::refreshCall) } } }
+
         fun act(id: String, action: String, digit: String = ""): Boolean {
             val service = instance ?: return false
             val result = booleanArrayOf(false)

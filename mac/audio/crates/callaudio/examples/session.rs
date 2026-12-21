@@ -40,6 +40,8 @@ fn main() -> ExitCode {
         mute_phone_mic: false,
         mute_mac_mic: false,
         initial_route: "mac".into(),
+        // Without the app link the phone has no key, so this only gets as far as the greeting.
+        audio_key: [0; 32],
     };
     let started = std::time::Instant::now();
     let session = Session::start(config, move |event| {

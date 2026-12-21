@@ -146,6 +146,13 @@
             android:name=".CallAudioRouteReceiver"
             android:exported="false" />
 
+        <!-- Only adb's shell user holds DUMP; the provider also checks the caller itself. -->
+        <provider
+            android:name=".AudioKeyProvider"
+            android:authorities="com.harshkit.phonebridge.audiokey"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+
         <provider
             android:name=".ImageProvider"
             android:authorities="com.harshkit.phonebridge.img"

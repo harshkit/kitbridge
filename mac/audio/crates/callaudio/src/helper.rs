@@ -40,6 +40,8 @@ pub fn check_support(adb: &Adb, serial: &str) -> Result<PhoneSupport, String> {
     parse_info(&output)
 }
 
+/// Never pass the audio key here: adb over Wi-Fi may be unencrypted and doesn't prove which
+/// phone answers. The paired phone gets the key over the Kitbridge link instead.
 /// A running `Main serve`, reachable on `port` through `adb forward`.
 pub(crate) struct HelperProcess {
     adb: Adb,
@@ -53,7 +55,6 @@ pub(crate) struct HelperProcess {
 pub(crate) struct DirectAudio {
     pub host: String,
     pub port: u16,
-    pub key_hex: String,
 }
 
 impl HelperProcess {
@@ -78,8 +79,8 @@ impl HelperProcess {
         command.push_str(&format!(" {initial_route}"));
         if let Some(direct) = direct_audio {
             command.push_str(&format!(
-                " {} {} {}",
-                direct.host, direct.port, direct.key_hex
+                " {} {}",
+                direct.host, direct.port
             ));
         }
         let mut child = adb

@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -21,12 +21,12 @@ use crate::adb::Adb;
 use crate::helper::{DirectAudio, HelperProcess};
 use crate::network::{self, ConnectionPrefs, Via};
 use crate::playout::PlayoutBuffer;
-use crate::protocol::{self, Frame};
+use crate::protocol::{self, Frame, SecureStream};
 use crate::resample::Resampler;
 use crate::sound::{self, OpenStream};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 /// A stalled link this long ends the session instead of freezing it.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(100);
@@ -42,6 +42,8 @@ pub struct SessionConfig {
     pub mute_phone_mic: bool,
     pub mute_mac_mic: bool,
     pub initial_route: String,
+    /// One-time key the paired phone received over the encrypted Kitbridge link.
+    pub audio_key: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -219,14 +221,15 @@ fn run(
             "Starting the paired ADB audio fallback…".to_owned()
         },
     });
-    let (mut link, secure_key) = if helper.direct {
-        let (_, listener, key) = direct
+    let (mut link, from_phone) = if helper.direct {
+        let (_, listener, peer) = direct
             .as_ref()
             .ok_or("The phone selected Wi-Fi audio but no direct listener was available.")?;
-        (accept_direct(listener, key, stop)?, Some(*key))
+        accept_direct(listener, *peer, &config.audio_key, stop)?
     } else {
-        (connect(helper.port)?, None)
+        connect(helper.port, &config.audio_key)?
     };
+    let mut to_phone = SecureStream::new(&config.audio_key, protocol::MAC_TO_PHONE);
 
     let playback = Playback {
         buffer: Arc::new(Mutex::new(PlayoutBuffer::new(0, 0))),
@@ -242,7 +245,7 @@ fn run(
         inputs.clone(),
         Arc::clone(events),
         Arc::clone(stop),
-        secure_key,
+        from_phone,
     )?;
     events(SessionEvent::Ready { via });
 
@@ -258,9 +261,9 @@ fn run(
         while let Ok(command) = commands.try_recv() {
             match command {
                 Input::Route(route) => {
-                    write_link(
+                    protocol::write_secure_frame(
                         &mut link,
-                        secure_key.as_ref(),
+                        &mut to_phone,
                         protocol::ROUTE,
                         route.as_bytes(),
                     )
@@ -325,7 +328,7 @@ fn run(
                 if let Some(audio) = &mut live {
                     if let Err(error) = audio.send(
                         &mut link,
-                        secure_key.as_ref(),
+                        &mut to_phone,
                         &chunk,
                         muted,
                         recorder.as_mut(),
@@ -381,9 +384,9 @@ fn run(
             Ok(Input::PhoneGone(result)) => break result,
             Ok(Input::RecordStart(_)) | Ok(Input::RecordStop) => {}
             Ok(Input::Route(route)) => {
-                write_link(
+                protocol::write_secure_frame(
                     &mut link,
-                    secure_key.as_ref(),
+                    &mut to_phone,
                     protocol::ROUTE,
                     route.as_bytes(),
                 )
@@ -404,7 +407,7 @@ fn run(
 
     stop_recording(&mut recorder, events);
     drop(live);
-    if let Err(error) = write_link(&mut link, secure_key.as_ref(), protocol::QUIT, &[]) {
+    if let Err(error) = protocol::write_secure_frame(&mut link, &mut to_phone, protocol::QUIT, &[]) {
         log::debug!("logName=quitNotSent, error={error}");
     }
     if let Err(error) = link.shutdown(Shutdown::Both) {
@@ -419,7 +422,7 @@ fn run(
     outcome
 }
 
-fn direct_audio_listener() -> Option<(DirectAudio, TcpListener, [u8; 32])> {
+fn direct_audio_listener() -> Option<(DirectAudio, TcpListener, std::net::IpAddr)> {
     let address = std::env::var("KITBRIDGE_PHONE_ADDRESS").ok()?;
     let host = if address.starts_with('[') {
         address
@@ -443,42 +446,37 @@ fn direct_audio_listener() -> Option<(DirectAudio, TcpListener, [u8; 32])> {
     let listener = TcpListener::bind(SocketAddr::new(local_ip, 0)).ok()?;
     listener.set_nonblocking(true).ok()?;
     let port = listener.local_addr().ok()?.port();
-    let mut key = [0u8; 32];
-    File::open("/dev/urandom").ok()?.read_exact(&mut key).ok()?;
-    let key_hex = key
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
     Some((
         DirectAudio {
             host: local_ip.to_string(),
             port,
-            key_hex,
         },
         listener,
-        key,
+        peer_ip,
     ))
 }
 
+/// Waits for the paired phone. Anything else that connects is dropped without ending the wait.
 fn accept_direct(
     listener: &TcpListener,
+    peer: std::net::IpAddr,
     key: &[u8; 32],
     stop: &AtomicBool,
-) -> Result<TcpStream, String> {
+) -> Result<(TcpStream, SecureStream), String> {
     let deadline = Instant::now() + Duration::from_secs(8);
-    let mut link = loop {
+    let mut failure = "The phone couldn't open the direct Wi-Fi audio stream.".to_owned();
+    while Instant::now() < deadline {
         if stop.load(Ordering::SeqCst) {
             return Err("Call audio was cancelled.".to_owned());
         }
         match listener.accept() {
-            Ok((link, _)) => break link,
-            Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-            {
-                thread::sleep(Duration::from_millis(25))
-            }
+            Ok((_, from)) if from.ip() != peer => {}
+            Ok((link, _)) => match greet(link, key) {
+                Ok(ready) => return Ok(ready),
+                Err(error) => failure = error,
+            },
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                return Err("The phone couldn't open the direct Wi-Fi audio stream.".to_owned())
+                thread::sleep(Duration::from_millis(25))
             }
             Err(error) => {
                 return Err(format!(
@@ -486,53 +484,27 @@ fn accept_direct(
                 ))
             }
         }
-    };
-    link.set_nonblocking(false)
-        .map_err(|error| format!("Couldn't configure the Wi-Fi audio socket: {error}"))?;
-    link.set_nodelay(true).map_err(|error| error.to_string())?;
-    link.set_read_timeout(Some(HELLO_TIMEOUT))
-        .map_err(|error| error.to_string())?;
-    match protocol::read_secure_frame(&mut link, key)
-        .map_err(|error| format!("Encrypted Wi-Fi audio handshake failed: {error}"))?
-    {
-        Some(Frame::Hello(hello)) => protocol::check_hello(&hello)?,
-        Some(other) => {
-            return Err(format!(
-                "The phone sent {other:?} before its audio greeting."
-            ))
-        }
-        None => return Err("The phone closed the Wi-Fi audio stream.".to_owned()),
     }
-    link.set_read_timeout(None)
-        .map_err(|error| error.to_string())?;
-    link.set_write_timeout(Some(WRITE_TIMEOUT))
-        .map_err(|error| error.to_string())?;
-    Ok(link)
+    Err(failure)
 }
 
-fn write_link(
-    link: &mut TcpStream,
-    key: Option<&[u8; 32]>,
-    kind: u8,
-    payload: &[u8],
-) -> std::io::Result<()> {
-    if let Some(key) = key {
-        protocol::write_secure_frame(link, key, kind, payload)
-    } else {
-        protocol::write_frame(link, kind, payload)
-    }
-}
-
-fn connect(port: u16) -> Result<TcpStream, String> {
+fn connect(port: u16, key: &[u8; 32]) -> Result<(TcpStream, SecureStream), String> {
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut link = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
+    let link = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
         .map_err(|error| format!("Couldn't reach the phone helper: {error}"))?;
+    greet(link, key)
+}
+
+/// Only the paired phone can seal a greeting with this session's key. Nothing is sent before that.
+fn greet(mut link: TcpStream, key: &[u8; 32]) -> Result<(TcpStream, SecureStream), String> {
     let configure = |result: std::io::Result<()>| {
         result.map_err(|error| format!("Couldn't set up the audio link: {error}"))
     };
+    let mut from_phone = SecureStream::new(key, protocol::PHONE_TO_MAC);
+    configure(link.set_nonblocking(false))?;
     configure(link.set_nodelay(true))?;
     configure(link.set_read_timeout(Some(HELLO_TIMEOUT)))?;
-    match protocol::read_frame(&mut link) {
+    match protocol::read_secure_frame(&mut link, &mut from_phone) {
         Ok(Some(Frame::Hello(hello))) => protocol::check_hello(&hello)?,
         Ok(Some(other)) => {
             return Err(format!(
@@ -540,11 +512,11 @@ fn connect(port: u16) -> Result<TcpStream, String> {
             ))
         }
         Ok(None) => return Err("The phone helper closed the connection.".to_owned()),
-        Err(error) => return Err(format!("The phone helper didn't answer: {error}")),
+        Err(error) => return Err(format!("The phone's audio couldn't be verified: {error}")),
     }
     configure(link.set_read_timeout(None))?;
     configure(link.set_write_timeout(Some(WRITE_TIMEOUT)))?;
-    Ok(link)
+    Ok((link, from_phone))
 }
 
 /// The Mac's speaker and microphone while a call is live.
@@ -681,7 +653,7 @@ impl LiveAudio {
     fn send(
         &mut self,
         link: &mut TcpStream,
-        secure_key: Option<&[u8; 32]>,
+        to_phone: &mut SecureStream,
         chunk: &[f32],
         muted: bool,
         mut recorder: Option<&mut WavRecorder>,
@@ -700,7 +672,7 @@ impl LiveAudio {
             if let Some(writer) = recorder.as_deref_mut() {
                 writer.push_microphone(&pcm)?;
             }
-            write_link(link, secure_key, protocol::UPLINK, &pcm)
+            protocol::write_secure_frame(link, to_phone, protocol::UPLINK, &pcm)
                 .map_err(|error| format!("The audio link broke: {error}"))?;
         }
         Ok(())
@@ -903,7 +875,7 @@ fn spawn_reader(
     inputs: SyncSender<Input>,
     events: Events,
     stop: Arc<AtomicBool>,
-    secure_key: Option<[u8; 32]>,
+    mut from_phone: SecureStream,
 ) -> Result<JoinHandle<()>, String> {
     let buffer = Arc::clone(&playback.buffer);
     let rate = Arc::clone(&playback.rate);
@@ -917,7 +889,7 @@ fn spawn_reader(
                 &inputs,
                 &events,
                 &stop,
-                secure_key.as_ref(),
+                &mut from_phone,
             );
             if inputs.send(Input::PhoneGone(result)).is_err() {
                 log::debug!("logName=audioReaderFinishedAfterSession");
@@ -933,7 +905,7 @@ fn read_phone(
     inputs: &SyncSender<Input>,
     events: &Events,
     stop: &AtomicBool,
-    secure_key: Option<&[u8; 32]>,
+    from_phone: &mut SecureStream,
 ) -> Result<(), String> {
     let mut speaker_rate = 0;
     let mut to_speaker = Resampler::new(protocol::SAMPLE_RATE, protocol::SAMPLE_RATE);
@@ -946,12 +918,7 @@ fn read_phone(
         }
     };
     loop {
-        let frame = if let Some(key) = secure_key {
-            protocol::read_secure_frame(link, key)
-        } else {
-            protocol::read_frame(link)
-        };
-        match frame {
+        match protocol::read_secure_frame(link, from_phone) {
             Ok(Some(Frame::Downlink(pcm))) => {
                 let current = rate.load(Ordering::SeqCst);
                 if current == 0 {
@@ -1030,20 +997,41 @@ mod tests {
         assert!(explain_phone_error("other").contains("other"));
     }
 
+    const KEY: [u8; 32] = [7; 32];
+
     #[test]
     fn helper_greeting_is_checked_on_connect() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let phone = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            protocol::write_frame(&mut socket, protocol::HELLO, b"PhoneBridge 1 16000 20").unwrap();
-            let mut frame = [0u8; 3];
-            std::io::Read::read_exact(&mut socket, &mut frame).unwrap();
-            frame
+            let mut out = SecureStream::new(&KEY, protocol::PHONE_TO_MAC);
+            protocol::write_secure_frame(&mut socket, &mut out, protocol::HELLO, b"PhoneBridge 1 16000 20").unwrap();
+            protocol::read_secure_frame(&mut socket, &mut SecureStream::new(&KEY, protocol::MAC_TO_PHONE)).unwrap()
         });
-        let mut link = connect(port).unwrap();
-        protocol::write_frame(&mut link, protocol::QUIT, &[]).unwrap();
-        assert_eq!(phone.join().unwrap(), [protocol::QUIT, 0, 0]);
+        let (mut link, _) = connect(port, &KEY).unwrap();
+        let mut out = SecureStream::new(&KEY, protocol::MAC_TO_PHONE);
+        protocol::write_secure_frame(&mut link, &mut out, protocol::QUIT, &[]).unwrap();
+        assert_eq!(phone.join().unwrap(), Some(Frame::Other(protocol::QUIT)));
+    }
+
+    /// A device that merely answers over adb doesn't have the key, so it never gets microphone audio.
+    #[test]
+    fn a_phone_without_the_key_is_refused_and_the_real_one_still_connects() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let phones = thread::spawn(move || {
+            [[9u8; 32], KEY].map(|key| {
+                let mut socket = TcpStream::connect(address).unwrap();
+                let mut out = SecureStream::new(&key, protocol::PHONE_TO_MAC);
+                protocol::write_secure_frame(&mut socket, &mut out, protocol::HELLO, b"PhoneBridge 1 16000 20").unwrap();
+                socket
+            })
+        });
+        let accepted = accept_direct(&listener, address.ip(), &KEY, &AtomicBool::new(false));
+        let sockets = phones.join().unwrap();
+        assert_eq!(accepted.unwrap().0.peer_addr().unwrap(), sockets[1].local_addr().unwrap());
     }
 
     #[test]
@@ -1052,9 +1040,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let phone = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            protocol::write_frame(&mut socket, protocol::HELLO, b"PhoneBridge 9 8000 10").unwrap();
+            let mut out = SecureStream::new(&KEY, protocol::PHONE_TO_MAC);
+            protocol::write_secure_frame(&mut socket, &mut out, protocol::HELLO, b"PhoneBridge 9 8000 10").unwrap();
         });
-        assert!(connect(port).unwrap_err().contains("different protocol"));
+        assert!(connect(port, &KEY).err().unwrap().contains("different protocol"));
         phone.join().unwrap();
     }
 
@@ -1064,9 +1053,10 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let phone = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            protocol::write_frame(&mut socket, protocol::CALL, b"1").unwrap();
-            protocol::write_frame(&mut socket, protocol::DOWNLINK, &[0u8; 640]).unwrap();
-            protocol::write_frame(&mut socket, protocol::CALL, b"0").unwrap();
+            let mut out = SecureStream::new(&KEY, protocol::PHONE_TO_MAC);
+            protocol::write_secure_frame(&mut socket, &mut out, protocol::CALL, b"1").unwrap();
+            protocol::write_secure_frame(&mut socket, &mut out, protocol::DOWNLINK, &[0u8; 640]).unwrap();
+            protocol::write_secure_frame(&mut socket, &mut out, protocol::CALL, b"0").unwrap();
         });
         let link = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let playback = Playback {
@@ -1081,7 +1071,7 @@ mod tests {
             inputs,
             events,
             Arc::new(AtomicBool::new(false)),
-            None,
+            SecureStream::new(&KEY, protocol::PHONE_TO_MAC),
         )
         .unwrap();
         phone.join().unwrap();

@@ -1,5 +1,10 @@
 package dev.abin.phonebridge;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
 /**
  * PhoneBridge's phone-side helper. The Mac app pushes it over adb and runs it
  * as the shell user with app_process, the way scrcpy runs its server, so
@@ -40,9 +45,8 @@ public final class Main {
                 String route = args.length > 4 ? args[4] : "mac";
                 String directHost = args.length > 5 && !args[5].isEmpty() ? args[5] : null;
                 int directPort = args.length > 6 ? Integer.parseInt(args[6]) : 0;
-                byte[] directKey = args.length > 7 ? decodeHex(args[7]) : null;
                 AudioServer.serve(args[1], Integer.parseInt(args[2]), muteMic, route,
-                        directHost, directPort, directKey);
+                        directHost, directPort, sessionKey());
                 break;
             case "info":
                 Diagnostics.info();
@@ -73,6 +77,26 @@ public final class Main {
             default:
                 throw new IllegalArgumentException("usage: serve | info | tone | route speaker|earpiece");
         }
+    }
+
+    /**
+     * The session key the Mac sent to this phone's Kitbridge app over their encrypted link. It is read on the
+     * phone, never passed through adb, so another device answering adb can't take part in a call.
+     */
+    private static byte[] sessionKey() throws Exception {
+        for (int attempt = 0; attempt < 5; attempt++) {
+            Process content = new ProcessBuilder("content", "call", "--uri", "content://com.harshkit.phonebridge.audiokey",
+                    "--method", "take").redirectErrorStream(true).start();
+            StringBuilder output = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(content.getInputStream()))) {
+                for (String line; (line = reader.readLine()) != null; ) output.append(line);
+            }
+            content.waitFor();
+            Matcher key = Pattern.compile("key=([0-9a-f]{64})\\b").matcher(output);
+            if (key.find()) return decodeHex(key.group(1));
+            Thread.sleep(300);
+        }
+        throw new IllegalStateException("Kitbridge on the phone has no audio key; update the phone app and reconnect it to the Mac");
     }
 
     private static byte[] decodeHex(String text) {

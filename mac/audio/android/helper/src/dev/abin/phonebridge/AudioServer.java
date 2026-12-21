@@ -12,9 +12,10 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 
 /**
- * Captures cellular-call audio in the shell process. It prefers a per-call
- * encrypted TCP stream to the Mac and falls back to an abstract local socket
- * reached through {@code adb forward} when the network blocks that stream.
+ * Captures cellular-call audio in the shell process. It prefers a TCP stream
+ * straight to the Mac and falls back to an abstract local socket reached
+ * through {@code adb forward} when the network blocks it. Both are encrypted
+ * with a one-time key that only the paired Mac and this phone's Kitbridge app hold.
  *
  * The Mac may connect before a call is live, for instance while the phone is
  * still ringing. A watcher follows the phone's audio mode and opens the
@@ -35,14 +36,14 @@ final class AudioServer {
     }
 
     static void serve(String socketName, int prebufferMs, boolean muteMic, String initialRoute,
-                      String directHost, int directPort, byte[] directKey) throws Exception {
+                      String directHost, int directPort, byte[] key) throws Exception {
         Protocol.Channel channel = null;
-        if (directHost != null && directPort > 0 && directKey != null) {
+        if (directHost != null && directPort > 0) {
             Socket direct = new Socket();
             try {
                 direct.connect(new InetSocketAddress(directHost, directPort), 3000);
                 direct.setTcpNoDelay(true);
-                channel = new Protocol.Channel(direct.getInputStream(), direct.getOutputStream(), directKey);
+                channel = new Protocol.Channel(direct.getInputStream(), direct.getOutputStream(), key);
                 ready("READY_DIRECT");
             } catch (Exception blockedNetworkPath) {
                 try { direct.close(); } catch (IOException ignored) {}
@@ -56,7 +57,7 @@ final class AudioServer {
             LocalSocket client = server.accept();
             accepted = true;
             server.close();
-            channel = new Protocol.Channel(client.getInputStream(), client.getOutputStream());
+            channel = new Protocol.Channel(client.getInputStream(), client.getOutputStream(), key);
         }
         channel.sendText(Protocol.HELLO, "PhoneBridge " + Protocol.VERSION + " "
                 + Protocol.SAMPLE_RATE + " " + Protocol.FRAME_MS);

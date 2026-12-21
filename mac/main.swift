@@ -24,6 +24,9 @@ let dir: URL = {
 }()
 let keyFile = dir.appendingPathComponent("key.hex")
 
+/// Times come from the phone; converting a wild one to Int would crash.
+private func plausibleMillis(_ ms: Double) -> Bool { (0...4_102_444_800_000).contains(ms) } // up to the year 2100
+
 private func validKey(_ s: String?) -> String? {
     s.flatMap { $0.range(of: #"^[0-9a-f]{64}$"#, options: .regularExpression) != nil ? $0 : nil }
 }
@@ -1320,6 +1323,7 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
     private var ownedCalls = Set<String>()
     private var dialedAt = Date.distantPast
     private var lastCallEventAt = Date.distantPast
+    private var shownCall: [String: Any]?
     private var handsetCall: [String: Any]? // a call living on the phone; shown if you pick Mac audio on the phone
     private let cameraDecodeLock = NSLock()
     private var cameraDecodeInFlight = false
@@ -1657,7 +1661,7 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
     private func receiveRecentCalls(_ raw: Any?, source: String? = nil) {
         guard let array = raw as? [[String: Any]] else { return }
         let items: [RecentCallEntry] = array.compactMap { item in
-            guard let timestamp = item["t"] as? Double else { return nil }
+            guard let timestamp = item["t"] as? Double, plausibleMillis(timestamp) else { return nil }
             let number = item["number"] as? String ?? ""
             let name = item["name"] as? String ?? item["title"] as? String ?? item["app"] as? String ?? number
             let date = Date(timeIntervalSince1970: timestamp / 1000)
@@ -1815,9 +1819,9 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
             let digits = (item["number"] ?? "").filter(\.isNumber)
             let name = (item["name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let dial = (item["dial"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let photo = item["photo"]
-            if digits.count >= 7 && !name.isEmpty {
-                phoneContactsSyncBuffer[digits] = PhoneContactRecord(name: name, dial: dial.isEmpty ? digits : dial, photo: photo)
+            let photo = item["photo"].flatMap { $0.utf8.count <= 200_000 ? $0 : nil } // a small portrait
+            if (7...20).contains(digits.count) && !name.isEmpty && phoneContactsSyncBuffer.count < 20_000 {
+                phoneContactsSyncBuffer[digits] = PhoneContactRecord(name: String(name.prefix(200)), dial: dial.isEmpty ? digits : dial, photo: photo)
             }
         }
         guard j["done"] as? Bool == true else { return }
@@ -1898,8 +1902,9 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
         let state = j["state"] as? String ?? "ringing"
         lastCallEventAt = Date()
         if state == "ended" {
-            forgetCall(id)
-            if id == call.id || call.app == "Phone" { closeCall() }
+            forgetCall(id); dialedAt = .distantPast
+            // Telecom ids name one exact call; the phone's other id covers whatever call it had.
+            if id == call.id || (call.app == "Phone" && (!id.hasPrefix("telecom-") || call.id == macOutgoingCallID)) { closeCall() }
             return
         }
         let incomingApp = j["app"] as? String ?? "Phone"
@@ -1908,7 +1913,7 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
             macAnswerAcceptedAt.map { Date().timeIntervalSince($0) < 30 } == true &&
             (macAnswerAcceptedNumber.isEmpty || incomingNumber.isEmpty ||
              macAnswerAcceptedNumber.filter(\.isNumber) == incomingNumber.filter(\.isNumber))
-        if state == "ringing" { ownedCalls.remove(id) } // a new call reusing the phone's stable call id
+        if state == "ringing", callPanel == nil { ownedCalls.remove(id) } // a new call reusing the phone's stable call id
         else if !ownedCalls.contains(id) {
             let pkg = j["pkg"] as? String ?? ""
             let phoneApp = incomingApp == "Phone" || ["incallui", "dialer", "telecom"].contains { pkg.contains($0) }
@@ -1921,8 +1926,9 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
                 if id == call.id { log("call \(state) on the phone; panel closed"); closeCall() }
                 return
             }
-            ownedCalls.insert(id)
+            ownedCalls.insert(id); dialedAt = .distantPast
         }
+        shownCall = j
         let previousID = call.id
         let previousState = call.state
         let wasStartedFromMac = previousID == macOutgoingCallID ||
@@ -1956,7 +1962,7 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
         else if call.photo == nil { call.photo = phoneContactPhoto(for: inferredNumber) }
         if call.state == "active" || call.state == "holding" {
             call.pending = ""
-            if call.since == nil, let ms = j["since"] as? Double, ms > 0 { call.since = Date(timeIntervalSince1970: ms / 1000) }
+            if call.since == nil, let ms = j["since"] as? Double, ms > 0, plausibleMillis(ms) { call.since = Date(timeIntervalSince1970: ms / 1000) }
             else if call.since == nil { call.since = Date() }
         } else { call.since = nil }
         log("call \(state) from \(call.app); shape \((j["shape"] as? [String: Any]).flatMap { try? JSONSerialization.data(withJSONObject: $0) }.map { String(decoding: $0, as: UTF8.self) } ?? "-")")
@@ -2004,6 +2010,8 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
             guard let self, self.callPanel != nil, self.lastCallEventAt < reconnect else { return }
             if self.call.audioLive { return self.closeStaleCall(since: reconnect) }
             self.ownedCalls.removeAll()
+            // An older phone app doesn't re-send long calls. Keep it reachable from "Kitbridge / Mac" on the phone.
+            if self.call.state != "ringing", self.shownCall?["id"] as? String == self.call.id { self.handsetCall = self.shownCall }
             self.closeCall()
         }
     }
@@ -2280,6 +2288,10 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
         environment["KITBRIDGE_MUTE_MAC_MIC"] = macMicMuted ? "1" : "0"
         call.macMicMuted = macMicMuted // a mute kept from the last call must show on the button
         environment["KITBRIDGE_CALL_ROUTE"] = callAudioRoute
+        // The key goes to the phone over the paired link, never through adb: only the paired phone can join the audio.
+        let audioKey = SymmetricKey(size: .bits256).withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() }
+        environment["KITBRIDGE_AUDIO_KEY"] = audioKey
+        send(["t": "audio_key", "key": audioKey])
         if let phoneADBAddress { environment["KITBRIDGE_PHONE_ADDRESS"] = phoneADBAddress }
         audioFailureReason = nil
         process.environment = environment
@@ -2637,6 +2649,8 @@ final class Bridge: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNot
             }
         case "call_audio_route":
             if let route = j["route"] as? String {
+                // Nobody at this Mac to notice: don't let the phone open its microphone while the screen is locked.
+                if route == "mac", observedMacLockState == "locked" { log("Mac audio refused: screen locked"); return }
                 if route == "mac", callPanel == nil, let handset = handsetCall, let id = handset["id"] as? String {
                     macAudioCallID = id // moved to the Mac from the phone: show it here with Mac audio
                     showCall(handset)
@@ -2835,6 +2849,7 @@ if CommandLine.arguments.dropFirst().first == "--test" {
     print("ok"); exit(0)
 }
 
+signal(SIGPIPE, SIG_IGN) // writing to an audio helper that just exited must fail, not end the app
 let app = NSApplication.shared
 let bridge = Bridge()
 app.delegate = bridge

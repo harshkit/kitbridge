@@ -30,12 +30,15 @@ Only someone holding the pairing key can complete the handshake. The pairing key
 
 **Calls.** Only the paired Mac (over the encrypted link) can ask the phone to answer, decline, end or place a call. The Mac asks you to confirm every number before dialling, including numbers from links, and accepts only plain numbers: anything with `*` or `#` (USSD/MMI codes such as call forwarding) is refused on the Mac, and on the phone such a code is never dialled automatically, only offered in the dialer.
 
+**Call audio.** The Mac makes a new 256-bit key for each audio session and sends it to the phone app over the encrypted link above, never through adb. The helper that adb starts on the phone reads it there, through a provider only the shell user can call. Every audio frame, over Wi-Fi or through adb, is AES-256-GCM with a direction and a counter, so another device on the network can't pose as the phone, listen, or replay audio. The phone can move a call to the Mac's microphone only while the Mac is unlocked.
+
 **Diagnostics.** "Phone Diagnostics" in the Mac menu asks the phone for Kitbridge's own log lines and its permission states, nothing from other apps, and saves them to `~/Library/Logs/Kitbridge-phone.log` on your Mac.
 
 ## What Kitbridge does not protect against
 
 - **Someone with access to your unlocked Mac or phone.** Keychain and Android Keystore protect pairing material at rest, but a person controlling an unlocked device or a compromised OS may still use the running app or its data.
 - **What adb can do.** Setup uses wireless debugging, and anyone you pair with adb can control the phone. Turn Wireless debugging off after setup if you don't use it otherwise.
+- **ADB over TCP (port 5555).** The optional "Set up Wi-Fi fallback using USB" leaves Android's older debugging port open until the phone restarts. Android still asks before trusting a new computer, but that connection isn't encrypted: someone actively intercepting it could control the phone. Use it only on a network you trust; Wireless debugging doesn't have this problem.
 - **READ_LOGS is broad.** Android grants it as "read all device logs". Kitbridge only starts `logcat` filtered to the `ClipboardService` tag and only looks for its own package name, but the permission itself is wider. Turn off "Send my copies to Mac" and revoke it (`adb shell pm revoke com.harshkit.phonebridge android.permission.READ_LOGS`) if you'd rather not grant it.
 - **A determined flood on your Wi-Fi.** Someone on the network who keeps opening connections fast enough can delay your phone from connecting. They still can't read or send anything.
 - **Who's on your Wi-Fi.** People on your network can see that a Kitbridge connection exists, and when and how much data flows, but not the contents.

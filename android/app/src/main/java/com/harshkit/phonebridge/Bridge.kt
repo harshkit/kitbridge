@@ -486,6 +486,7 @@ object Link {
                 send(JSONObject().put("t", "callacted").put("id", id).put("act", what).put("ok", ok))
                 return
             }
+            "audio_key" -> { AudioKeyProvider.key = j.optString("key"); return }
             "call_audio_route" -> {
                 PhoneCallAudio.select(ctx, j.optString("route"), sendToMac = false)
                 return
@@ -618,18 +619,7 @@ class BridgeService : NotificationListenerService() {
                     } else {
                         Calls.remember(PHONE_CALL_ID, null, null, null, telecom = true)
                     }
-                    val contactName = PhoneContacts.nameForNumber(combinedNumber)
-                    android.util.Log.i("Kitbridge", "Phone call state: $callState; caller number ${if (combinedNumber.isEmpty()) "unavailable" else "available"}; contact ${if (contactName == null) "unmatched" else "matched"}")
-                    if (!KitbridgeInCallService.roleHeld(this@BridgeService)) {
-                        Link.send(JSONObject().put("t", "call").put("id", PHONE_CALL_ID).put("state", callState)
-                            .put("app", "Phone")
-                            .put("name", contactName ?: combinedNumber.ifEmpty { "Unknown caller" })
-                            .put("number", combinedNumber)
-                            .put("can", org.json.JSONArray().apply {
-                                if (callState == "ringing") { put("answer"); put("decline") }
-                                else if (callState == "active") put("hangup")
-                            }))
-                    }
+                    sendPhoneCall()
                     if (callState == "active") PhoneCallAudio.show(this@BridgeService)
                     else PhoneCallAudio.dismiss(this@BridgeService)
                 }
@@ -644,14 +634,38 @@ class BridgeService : NotificationListenerService() {
         else PhoneCallAudio.dismiss(this)
     }
 
+    /** Reports the SIM call state last seen by the listener above. */
+    private fun sendPhoneCall() {
+        val number = lastPhoneNumber
+        val callState = when (lastPhoneState) {
+            android.telephony.TelephonyManager.CALL_STATE_RINGING -> "ringing"
+            android.telephony.TelephonyManager.CALL_STATE_OFFHOOK -> "active"
+            else -> "ended"
+        }
+        val contactName = PhoneContacts.nameForNumber(number)
+        android.util.Log.i("Kitbridge", "Phone call state: $callState; caller number ${if (number.isEmpty()) "unavailable" else "available"}; contact ${if (contactName == null) "unmatched" else "matched"}")
+        if (KitbridgeInCallService.roleHeld(this) || (callState != "ended" && !Link.on("calls"))) return
+        Link.send(JSONObject().put("t", "call").put("id", PHONE_CALL_ID).put("state", callState)
+            .put("app", "Phone")
+            .put("name", contactName ?: number.ifEmpty { "Unknown caller" })
+            .put("number", number)
+            .put("can", org.json.JSONArray().apply {
+                if (callState == "ringing") { put("answer"); put("decline") }
+                else if (callState == "active") put("hangup")
+            }))
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification) = forward(sbn, live = true)
 
     /** After every (re)connect: re-send what's still on the phone from the last 10 minutes. The Mac skips
      *  anything it already showed, so notifications that arrived while the link was down aren't lost. */
     fun resync() {
         val since = System.currentTimeMillis() - 10 * 60_000
-        runCatching { activeNotifications }.getOrNull()?.filter { it.postTime > since }?.sortedBy { it.postTime }
+        runCatching { activeNotifications }.getOrNull()?.filter { it.postTime > since || it.notification.category == Notification.CATEGORY_CALL }?.sortedBy { it.postTime }
             ?.forEach { runCatching { forward(it, live = false) } }
+        // The Mac closes a call it hears nothing about after a reconnect, however long the call has lasted.
+        if (lastPhoneState != android.telephony.TelephonyManager.CALL_STATE_IDLE) sendPhoneCall()
+        KitbridgeInCallService.resend()
     }
 
     /** The category if this notification may go to the Mac (your switches allow it), else null. */
@@ -1109,6 +1123,25 @@ class SendActivity : Activity() {
 }
 
 /** Serves the last image the Mac copied, so it can sit on the Android clipboard as a content:// URI. */
+/**
+ * Hands the Mac's one-time call-audio key to the call-audio helper, which adb runs on this phone as the shell user.
+ * Only the shell (or root) may ask, and a key is given out once.
+ */
+class AudioKeyProvider : ContentProvider() {
+    override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
+        if (android.os.Binder.getCallingUid() !in setOf(2000, 0)) throw SecurityException("shell only")
+        if (method != "take") return null
+        return key?.takeIf { it.matches(Regex("[0-9a-f]{64}")) }?.let { Bundle().apply { putString("key", it) } }.also { key = null }
+    }
+    override fun onCreate() = true
+    override fun getType(uri: Uri): String? = null
+    override fun query(u: Uri, p: Array<String>?, s: String?, a: Array<String>?, o: String?) = null
+    override fun insert(u: Uri, v: ContentValues?) = null
+    override fun update(u: Uri, v: ContentValues?, s: String?, a: Array<String>?) = 0
+    override fun delete(u: Uri, s: String?, a: Array<String>?) = 0
+    companion object { @Volatile var key: String? = null }
+}
+
 class ImageProvider : ContentProvider() {
     override fun onCreate() = true
     override fun getType(uri: Uri) = Link.clipMime
@@ -1391,6 +1424,7 @@ object PhoneCallLog {
     @Synchronized fun syncNow() {
         val context = Link.ctx
         if (context.checkSelfPermission(Manifest.permission.READ_CALL_LOG) != PackageManager.PERMISSION_GRANTED) return
+        if (!Link.on("calls")) return
         val entries = org.json.JSONArray()
         val projection = arrayOf(CallLog.Calls.NUMBER, CallLog.Calls.CACHED_NAME, CallLog.Calls.TYPE, CallLog.Calls.DATE)
         val order = "${CallLog.Calls.DATE} DESC"

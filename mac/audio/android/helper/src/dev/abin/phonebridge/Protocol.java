@@ -1,20 +1,20 @@
 package dev.abin.phonebridge;
 
 import java.io.DataInputStream;
-import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.security.SecureRandom;
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
  * Frames exchanged with the Mac over one socket:
- * {@code type (1 byte) | length (2 bytes, little-endian) | payload}.
+ * {@code type (1 byte) | length (2 bytes, little-endian) | payload}, each sealed with the
+ * session's AES-256-GCM key and preceded by its sealed length (4 bytes, big-endian).
  * Audio is 16 kHz mono 16-bit little-endian PCM in 20 ms frames.
  */
 final class Protocol {
@@ -56,20 +56,16 @@ final class Protocol {
 
     /** Thread-safe sending side plus a single-reader receiving side. */
     static final class Channel {
+        /** Nonce directions: phone to Mac, Mac to phone. Each side counts frames, so replays fail. */
+        private static final byte OUT = 1, IN = 2;
         private final DataInputStream in;
         private final OutputStream out;
-        private final DataOutputStream dataOut;
         private final byte[] secureKey;
-        private final SecureRandom random = new SecureRandom();
-
-        Channel(InputStream in, OutputStream out) {
-            this(in, out, null);
-        }
+        private long sent, received;
 
         Channel(InputStream in, OutputStream out, byte[] secureKey) {
             this.in = new DataInputStream(in);
             this.out = out;
-            this.dataOut = new DataOutputStream(out);
             this.secureKey = secureKey;
         }
 
@@ -82,14 +78,8 @@ final class Protocol {
             plain[1] = (byte) (length & 0xFF);
             plain[2] = (byte) ((length >> 8) & 0xFF);
             System.arraycopy(payload, 0, plain, 3, length);
-            if (secureKey == null) {
-                out.write(plain);
-            } else {
-                byte[] nonce = new byte[12]; random.nextBytes(nonce);
-                byte[] encrypted = crypt(Cipher.ENCRYPT_MODE, nonce, plain);
-                dataOut.writeInt(nonce.length + encrypted.length);
-                out.write(nonce); out.write(encrypted);
-            }
+            byte[] encrypted = crypt(Cipher.ENCRYPT_MODE, OUT, sent++, plain);
+            out.write(ByteBuffer.allocate(4 + encrypted.length).putInt(encrypted.length).put(encrypted).array());
             out.flush();
         }
 
@@ -100,35 +90,20 @@ final class Protocol {
 
         /** Returns null once the Mac has closed the connection. */
         Frame receive() throws IOException {
-            int type;
-            if (secureKey != null) {
-                int length;
-                try { length = in.readInt(); } catch (EOFException closed) { return null; }
-                if (length < 31 || length > 12 + 16 + MAX_PAYLOAD + 3) throw new IOException("invalid encrypted audio frame length");
-                byte[] nonce = new byte[12]; in.readFully(nonce);
-                byte[] encrypted = new byte[length - nonce.length]; in.readFully(encrypted);
-                byte[] plain = crypt(Cipher.DECRYPT_MODE, nonce, encrypted);
-                if (plain.length < 3) throw new IOException("truncated encrypted audio frame");
-                type = plain[0] & 0xFF;
-                int payloadLength = (plain[1] & 0xFF) | ((plain[2] & 0xFF) << 8);
-                if (plain.length != payloadLength + 3) throw new IOException("invalid decrypted audio frame length");
-                return new Frame(type, java.util.Arrays.copyOfRange(plain, 3, plain.length));
-            }
-            type = in.read();
-            if (type < 0) return null;
-            try {
-                int low = in.readUnsignedByte();
-                int high = in.readUnsignedByte();
-                byte[] payload = new byte[low | (high << 8)];
-                in.readFully(payload);
-                return new Frame(type, payload);
-            } catch (EOFException closedMidFrame) {
-                return null;
-            }
+            int length;
+            try { length = in.readInt(); } catch (EOFException closed) { return null; }
+            if (length < 16 + 3 || length > 16 + 3 + MAX_PAYLOAD) throw new IOException("invalid encrypted audio frame length");
+            byte[] encrypted = new byte[length]; in.readFully(encrypted);
+            byte[] plain = crypt(Cipher.DECRYPT_MODE, IN, received++, encrypted);
+            if (plain.length < 3) throw new IOException("truncated encrypted audio frame");
+            int payloadLength = (plain[1] & 0xFF) | ((plain[2] & 0xFF) << 8);
+            if (plain.length != payloadLength + 3) throw new IOException("invalid decrypted audio frame length");
+            return new Frame(plain[0] & 0xFF, java.util.Arrays.copyOfRange(plain, 3, plain.length));
         }
 
-        private byte[] crypt(int mode, byte[] nonce, byte[] bytes) throws IOException {
+        private byte[] crypt(int mode, byte direction, long counter, byte[] bytes) throws IOException {
             try {
+                byte[] nonce = ByteBuffer.allocate(12).put(direction).putLong(4, counter).array();
                 Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
                 cipher.init(mode, new SecretKeySpec(secureKey, "AES"), new GCMParameterSpec(128, nonce));
                 return cipher.doFinal(bytes);
